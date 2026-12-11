@@ -8,6 +8,8 @@ from openpilot.starpilot.longitudinal.encouragement import BOOST_KEYS, BOOST_STR
 from openpilot.starpilot.longitudinal.lead_approach_runtime import KEY as LEAD_APPROACH_KEY
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import KEY as LEAD_TAKEOFF_KEY
 from openpilot.starpilot.longitudinal.planner_selection import KEY as PLANNER_SELECTION_KEY
+from openpilot.starpilot.longitudinal.start_assist import (KEY as START_ASSIST_KEY, STRENGTH_KEY as START_ASSIST_STRENGTH_KEY,
+                                                          MIN_STRENGTH_PERCENT, MAX_STRENGTH_PERCENT)
 from openpilot.starpilot.speed_limits.runtime_settings import WHEEL_OVERRIDE_KEY
 
 AGGRESSIVE_COOLING_KEY = "AggressiveCoolingEnabled"
@@ -34,6 +36,7 @@ BOOL_DEFAULTS = {
   "CustomPersonalities": False, PLANNER_SELECTION_KEY: True,
   LEAD_APPROACH_KEY: False,
   LEAD_TAKEOFF_KEY: False,
+  START_ASSIST_KEY: False,
   DOWNHILL_KEY: False,
   NUDGE_KEY: True,
   LOW_SPEED_CRUISE_ON_SET: False,
@@ -45,12 +48,13 @@ BOOL_DEFAULTS = {
 }
 FLOAT_SPECS = {
   **dict.fromkeys((*BOOST_STRENGTH_KEYS.values(), BOOST_KEYS["traffic"]), (0.0, MAX_BOOST_PERCENT, 5.0, "%")),
+  START_ASSIST_STRENGTH_KEY: (MIN_STRENGTH_PERCENT, MAX_STRENGTH_PERCENT, 5.0, "%"),
   SURPLUS_KEY: (0, MAX_SURPLUS_MPH, 1, "mph"),
   "ForceStopDistanceOffset": (-20, 20, 1, "ft"),
   "LaneCenterOffset": (-0.3, 0.3, 0.01, "m"),
   "LaneCenteringE2EAuthority": (0.0, 1.0, 0.05, "fraction"),
   "LaneCenteringStrength": (0.5, STRENGTH_MAX, 0.015, "fraction"),
-  **{f"{name}{suffix}": (0.5, 3.0, 0.05, "s")
+  **{f"{name}{suffix}": (0.5, 3.0, 0.1, "s")
      for name in ("Aggressive", "Standard", "Relaxed") for suffix in ("Follow", "FollowHigh")},
   **{f"{name}{suffix}": (25.0, 200.0, 5.0, "%")
      for name in ("Aggressive", "Standard", "Relaxed")

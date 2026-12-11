@@ -6,7 +6,6 @@ from dataclasses import replace
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
-from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from opendbc.car.gm.values import NO_ACC_BOLT_CAR, bolt_pedal_regen_gear, is_bolt_pedal_profile
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import MAX_ACCEL as TAKEOFF_ACCEL_MAX
@@ -18,6 +17,7 @@ from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.personality_accel_boost import PersonalityAccelBoost
 from openpilot.starpilot.longitudinal.encouragement import Encouragement
+from openpilot.starpilot.longitudinal.traffic_coast import TrafficCoast, supported as traffic_coast_supported
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (LongitudinalMpc, LongitudinalPlanSource, get_T_FOLLOW, get_jerk_factor,
                                                                                       qualified_model_leads, ModelLeadHistory, should_trigger_planner_fcw)
@@ -33,6 +33,7 @@ from openpilot.starpilot.longitudinal.cruise_ceiling import CruiseCeiling, Curve
 from openpilot.starpilot.longitudinal.profile_runtime import (AppliedProfile, ProfileSmoother, ProfileTuning, SelectedProfileTuning,
                                                              TRAFFIC_CRUISE_BRAKE_MAGNITUDE)
 from openpilot.starpilot.longitudinal.slc_coast import braking_lead_relevant
+from openpilot.starpilot.speed_limits.lower_timing import BrakeResponse
 from openpilot.starpilot.longitudinal.downhill_coast import speed_error as downhill_speed_error
 from openpilot.starpilot.conditional_mode.ui_action import current_authority, fresh_service
 from openpilot.starpilot.longitudinal.throttle_gate import ModelThrottleGate
@@ -44,6 +45,7 @@ from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_targ
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
+from openpilot.starpilot.longitudinal.start_assist import StartAssist
 from openpilot.starpilot.longitudinal.lead_behavior import adjust as adjust_lead_behavior
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
 from openpilot.starpilot.car.ford.stopped_lead import owner_for as ford_stop_owner
@@ -162,6 +164,9 @@ class LongitudinalPlanner:
     self.gentle_curve_slowdown = True
     self.personality_accel_boost = PersonalityAccelBoost(dt)
     self.personality_boost_scale = 1.0
+    self.start_assist = StartAssist(dt)
+    self.start_assist_scale = 0.0  # Traffic Light Start Assist strength as a fraction, 0 = off (plannerd sets it)
+    self.start_assist_creep_ok = False   # nothing blocked a red + amber creep on the last cycle
     self.encouragement = Encouragement()
     self.plan_drive_id = 0
     self.throttle_gate = ModelThrottleGate()
@@ -180,6 +185,9 @@ class LongitudinalPlanner:
     self.output_a_target = init_a
     self.extra_boost_mps2 = 0.
     self.output_should_stop = False
+    # How this planner brakes toward a lower SLC cap, for SLC's Auto lower-limit timing (the next cycle reads it).
+    self.slc_brake_response = BrakeResponse(-A_CRUISE_MIN, CRUISE_ACCEL_RESPONSE_TIME, SLC_BRAKE_ONSET_JERK, -SLC_BRAKE_ONSET_ACCEL,
+                                            min(max(float(CP.longitudinalActuatorDelay), 0.), 2.))
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -195,6 +203,7 @@ class LongitudinalPlanner:
     self.follow_jerk = FollowJerk(CP)
     self.vehicle_cost_owner = planner_cost_owner(CP)
     self.lead_takeoff = LeadTakeoff()
+    self.traffic_coast = TrafficCoast(self.dt) if traffic_coast_supported(CP) else None
     self.button_cruise = highlander_cruise_owner(CP, dt)
     self.vehicle_far_follow = far_follow_owner(CP, dt)
     self.vision_stop_buffer = vision_stop_owner(CP)
@@ -218,6 +227,7 @@ class LongitudinalPlanner:
       self.manual_cruise_step_until_ns = 0
       self.model_lead_history.clear()
       self.curve_speed.reset()
+      self.start_assist.reset()
     self.plan_drive_id = drive_id
     model_y_no_lead_takeoff = (faster_lead_takeoff and self.CP.carFingerprint == 'TESLA_MODEL_Y' and
                                not any(lead.present for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)))
@@ -353,6 +363,10 @@ class LongitudinalPlanner:
         follow_seconds=selected_follow, active=profile_eligible and not reset_state)
       if preap_acceleration_cap is not None:
         acceleration_cap = preap_acceleration_cap
+    # Traffic Light Start Assist: from a held full stop with no car within 20 m, in Experimental (start_assist.py)
+    self.start_assist.step(sm, scale=self.start_assist_scale,
+                           eligible=bool(sm['selfdriveState'].experimentalMode and profile_eligible and not reset_state),
+                           creep_ok=self.start_assist_creep_ok)
     self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality,
                     follow_seconds=follow if follow is not None else
                     (self.last_profile.follow_seconds if self.last_profile is not None else None),
@@ -544,6 +558,10 @@ class LongitudinalPlanner:
       (coast_plan is None or not (coast_plan.force_decel or coast_plan.pulse_coasting or coast_plan.brake_floor is not None)) and
       v_cruise == selected_mps
     )
+    # The braking allowance get_cruise_accel applies below: personality, braking response, traffic and curve/turn floors.
+    slc_brake = -max(ACCEL_MIN, -cruise_profile.cruise_brake_magnitude) if cruise_profile is not None else -max(ACCEL_MIN, global_floor)
+    self.slc_brake_response = BrakeResponse(slc_brake, CRUISE_ACCEL_RESPONSE_TIME, SLC_BRAKE_ONSET_JERK, -SLC_BRAKE_ONSET_ACCEL,
+                                            min(max(float(action_delay), 0.), 2.))
     predicted_speed = None
     if (not reset_state and v_cruise == selected_mps and
         not (ceiling.effective_mps is not None or curve.effective_mps is not None or navigation_target is not None or
@@ -573,8 +591,6 @@ class LongitudinalPlanner:
     cruise_should_stop = should_stop(v_ego, self.a_cruise, self.stop_speed)
 
     e2e_active = sm['selfdriveState'].experimentalMode
-    personality = sm['selfdriveState'].personality
-    relaxed = personality == log.LongitudinalPersonality.relaxed
     curve_offset = 0.0
     roll = sm['vehicleParameters'].roll
     if (self.gentle_curve_slowdown and e2e_active and self.CP.openpilotLongitudinalControl and not reset_state and
@@ -587,14 +603,18 @@ class LongitudinalPlanner:
     else:
       self.curve_speed.reset()
 
-    boost_blocked = (
+    # Everything that blocks the End to End boost except the model's own stop flag: Start on Red + Amber creeps while the
+    # model still says stop, so it is cancelled by this instead (start_assist.py)
+    creep_blocked = (
       not e2e_active or not profile_eligible or reset_state or self.fcw or not self.allow_throttle or self.force_stop_plan.forcing or
-      output_should_stop_mpc or output_should_stop_e2e or cruise_should_stop or self.mpc.solution_status != 0 or
+      output_should_stop_mpc or cruise_should_stop or self.mpc.solution_status != 0 or
       curve.effective_mps is not None or curve_offset < 0.0 or traffic_mode is None or sm['controlsState'].forceDecel or
       not cs.canValid or cs.canTimeout or cs.gasPressed or cs.brakePressed or
       not all(getattr(sm, health, {}).get(service, False)
               for health in ('alive', 'valid', 'freq_ok') for service in ('modelV2', 'carState', 'radarState'))
     )
+    boost_blocked = creep_blocked or output_should_stop_e2e
+    self.start_assist_creep_ok = not creep_blocked
     converge = experimental_speed_nudge is True
     convergence_blocked = converge and (self.force_stop_plan.should_stop or
                                         self.force_stop_plan.approach_distance_m > 0.0 or
@@ -614,15 +634,30 @@ class LongitudinalPlanner:
       slc_limited=ceiling.effective_mps is not None and navigation_target is None)
     extra_boost_model = encouraged_model
     personality_model = output_a_target_e2e
-    if boost_blocked or relaxed or traffic_mode is True or self.personality_boost_scale == 0.0:
+    if boost_blocked or traffic_mode is True or self.personality_boost_scale == 0.0:
       self.personality_accel_boost.reset()
     else:
-      boosted_model = self.personality_accel_boost.update(sm, output_a_target_e2e, 0.0)
-      scale = self.personality_boost_scale if output_a_target_e2e > 0.0 else min(self.personality_boost_scale, 1.0)
-      personality_model = output_a_target_e2e + scale * (boosted_model - output_a_target_e2e)
+      boosted_model = self.personality_accel_boost.update(sm, output_a_target_e2e, 0.0, strength=min(self.personality_boost_scale, 1.0))
+      # Strength above 100% only adds to acceleration, never softens braking further
+      extra = max(self.personality_boost_scale, 1.0) if output_a_target_e2e > 0.0 else 1.0
+      personality_model = output_a_target_e2e + extra * (boosted_model - output_a_target_e2e)
       encouraged_model = max(personality_model, encouraged_model)
     manual_model = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
     output_a_target_e2e = output_a_target_e2e + curve_offset if curve_offset < 0.0 else max(manual_model, encouraged_model)
+    if self.start_assist.active and (creep_blocked if self.start_assist.creeping else boost_blocked):
+      self.start_assist.reset('blocked', v_ego)
+    start_floor = self.start_assist.request(self.start_assist_scale, v_ego)
+    if start_floor is not None:
+      # A floor under the End to End request until the car rolls; leads, stops and the other candidates still win
+      # through min() below (at a no-lead release the MPC and cruise sit at the acceleration limit)
+      output_a_target_e2e = max(output_a_target_e2e, start_floor)
+      if self.start_assist.creeping:
+        # Start on Red + Amber: the model still says stop until the green, so its stop flag is cleared for the creep.
+        # Force Stops, the MPC and cruise stop flags still apply through output_should_stop below.
+        output_should_stop_e2e = False
+    if self.start_assist.holding_stop:
+      # A creep ended without a green: stop again. modeld only raises its stop flag below 0.3 m/s (start_assist.py)
+      output_should_stop_e2e = True
 
     # Start using regen while the model still has room in its slowing trajectory.
     if (self.bolt_regen_preview and e2e_active and profile_eligible and not reset_state and
@@ -718,6 +753,19 @@ class LongitudinalPlanner:
         active=profile_eligible and not reset_state and self.mpc.solution_status == 0)
     if preap_acceleration_cap is not None:
       output_a_target = min(output_a_target, preap_acceleration_cap)
+    if self.traffic_coast is not None:
+      output_a_target = self.traffic_coast.update(
+        float(output_a_target),
+        active=bool(traffic_mode is True and profile_eligible and not reset_state and not self.fcw and not self.output_should_stop and
+                    not self.force_stop_plan.forcing and not self.force_stop_plan.should_stop and
+                    self.force_stop_plan.approach_distance_m == 0. and not sm['controlsState'].forceDecel and
+                    not cs.gasPressed and not cs.brakePressed and not cs.standstill and self.mpc.solution_status == 0 and
+                    curve_offset == 0. and not sm['modelV2'].action.shouldStop),
+        leads=tuple((bool(lead.present), float(lead.dRel), float(lead.vLead), float(lead.aLeadK))
+                    for lead in (sm['radarState'].leadOne, sm['radarState'].leadTwo)),
+        v_ego=float(v_ego), mpc_target=float(output_a_target_mpc),
+        model_target=float(output_a_target_e2e) if sm['selfdriveState'].experimentalMode else None,
+        cruise_target=float(self.a_cruise))
     if self.ford_stop_approach is not None:
       output_a_target, self.output_should_stop = self.ford_stop_approach.sample(
         sm, now_ns=sample_now_ns, drive_id=drive_id, target=float(output_a_target),

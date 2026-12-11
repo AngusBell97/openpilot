@@ -1,4 +1,7 @@
+from dataclasses import replace
+
 from openpilot.common.hardware import HARDWARE
+from openpilot.starpilot.favorites import actions as favorite_actions
 from openpilot.starpilot.favorites.actions import SET_SPEED, mapped_actions
 from openpilot.starpilot.favorites.layout_actions import layout_actions
 from openpilot.starpilot.favorites.owner import FavoritesOwner
@@ -15,8 +18,25 @@ class FavoritesGateway:
 
   def actions(self):
     context = self.settings.context.sample()
-    actions = mapped_actions(lambda page: self.settings._state(page, context), lambda _request: False,
+    locked = set()
+    alpha_off = False
+
+    def feature_state(page):
+      nonlocal alpha_off
+      state, page_locked, _, page_off, _ = self.settings._state_marks(page, context)
+      locked.update(page_locked)
+      alpha_off = alpha_off or page_off
+      return state
+    actions = mapped_actions(feature_state, lambda _request: False,
                              lambda: self.settings._state("appearance", context), lambda _request: False)
+    # With Alpha Longitudinal saved Off on a car that needs it, say so on the settings and driving actions it blocks.
+    if alpha_off:
+      from openpilot.starpilot.galaxy.settings import ALPHA_LONG_NOTICE
+      speed = {favorite_actions.EXPERIMENTAL, favorite_actions.CYCLE_PERSONALITY, favorite_actions.INCREASE_SPEED,
+               favorite_actions.DECREASE_SPEED, favorite_actions.SET_SPEED, favorite_actions.FORCE_COAST,
+               favorite_actions.PULSE_GLIDE, favorite_actions.TRAFFIC}
+      actions = {key: replace(action, available=False, reason=ALPHA_LONG_NOTICE) if key in locked or key in speed else action
+                 for key, action in actions.items()}
     # Galaxy only assigns slots; the device's own profile decides which layout a toggle edits.
     profile = "compact" if HARDWARE.get_device_type() == "mici" else "large"
     actions.update(layout_actions(self.settings.params, profile, lambda: False))

@@ -259,15 +259,15 @@ class NudgePreferences:
         try:
           raw, readable = read_saved(self.params, key, 16)
           if readable and raw is None:
-            self.boost_strengths[name] = None
+            # Not set yet: the old slider carries over unchanged (it has used the same scale on this build since 1 Dec)
+            self.boost_strengths[name] = self.boost_scales[name]
             continue
           percent = float(raw) if readable and raw is not None else -1.0
           if not 0.0 <= percent <= MAX_BOOST_PERCENT:
             raise ValueError("Invalid saved Boost Strength")
-          self.boost_strengths[name] = percent / 100.0
-          baseline = BOOST_DEFAULT_PERCENT[name]
-          extra_scale = 1.0 + (percent - baseline) / 100.0
-          self.boost_scales[name] = min(MAX_BOOST_PERCENT / 100.0, extra_scale)
+          # Angus, 6 Dec 2026: one scale in every personality (100% = Aggressive's boost), and the same percentage
+          # scales Add Extra Boost, as on his build since 1 Dec
+          self.boost_strengths[name] = self.boost_scales[name] = percent / 100.0
         except (OSError, RuntimeError, TypeError, ValueError):
           self.boost_strengths[name] = self.boost_scales[name] = 0.0
     return self.enabled

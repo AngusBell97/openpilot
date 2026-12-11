@@ -6,6 +6,8 @@ import tempfile
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
+import pytest
+
 from openpilot.cereal import log
 from openpilot.common.params import Params
 from openpilot.starpilot.maps import shadow_lifecycle
@@ -85,13 +87,23 @@ def test_expired_map_falls_through_to_current_dashboard_without_renewal():
   assert values[sel.Source.MAP].candidate is None
 
 
+@pytest.mark.parametrize('selection', ['current', 'predicted', 'possible'])
+def test_the_sole_matched_road_is_a_reading_whatever_its_selection(selection):
+  # mapd publishes a way only when it is the sole road in its ambiguity envelope; 'possible' is its first match after
+  # a gap and 'predicted' the expected continuation (drive 000000af: ~0.2 s of every Maps gap was lost to them).
+  frame = replace(ms.decode_event(packet().to_bytes()), way_selection=selection)
+  source = MapSource()
+  observation = source.step(frame, received=True, now_boot_ns=BOOT, transport_alive=True, drive_session='drive',
+                            car_fingerprint='vehicle')
+  assert observation.kind is acc.ObservationKind.VALID and observation.candidate.speed_mps == frame.speed_mps
+
+
 def test_map_loss_no_metadata_and_lookahead_reuse_only_the_previous_accepted_limit():
   authority = acc.Authority(acc.Mode.COMBINED, acc.LongitudinalOwner.SYSTEM, True, True, False, False)
   prior = acc.AcceptedLimit(acc.Candidate('map', acc.ObservationIdentity(acc.IdentityKind.GEOGRAPHIC, value='previous-way'), 20.), 'drive', 0)
   frame = ms.decode_event(packet().to_bytes())
   without_limit = replace(frame, status='matchedNoLimit', speed_mps=0.)
-  for changed in (replace(frame, way_selection='possible'), replace(frame, way_selection='predicted'),
-                  replace(frame, way_selection='extended'), replace(frame, version=1),
+  for changed in (replace(frame, way_selection='extended'), replace(frame, version=1),
                   replace(frame, tile_loaded=False), replace(frame, event_mono_ns=BOOT+1),
                   without_limit, replace(without_limit, way_selection='possible'),
                   replace(without_limit, event_valid=False), replace(without_limit, event_mono_ns=BOOT+1),

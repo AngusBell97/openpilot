@@ -19,6 +19,7 @@ from openpilot.starpilot.longitudinal.lane_change_gap import LaneGapPreferences
 from openpilot.starpilot.longitudinal.experimental_release import ConditionalHandoff
 from openpilot.starpilot.longitudinal.lead_approach import LeadApproachKey
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import TakeoffPreferences
+from openpilot.starpilot.longitudinal.start_assist import StartAssistPreferences
 from openpilot.starpilot.longitudinal.encouragement import NudgePreferences
 from openpilot.starpilot.longitudinal.enhanced_stop_runtime import EnhancedStopRuntime
 from openpilot.starpilot.longitudinal.stop_resume import collect_resume
@@ -362,6 +363,7 @@ def starpilot_main():
   curve_status = CurveStatusPublisher() if curve_host is not None else None
   force_stop_owner = EnhancedStopRuntime(params) if CP.openpilotLongitudinalControl else None
   takeoff_preferences = TakeoffPreferences(params) if CP.openpilotLongitudinalControl else None
+  start_assist_preferences = StartAssistPreferences(params) if CP.openpilotLongitudinalControl else None
   stop_resume_sock = messaging.sub_sock("carState", conflate=False) if force_stop_owner is not None else None
   conditional_host = (ConditionalPlannerHost(params, enabled_scene_owners=(frozenset({'traffic_mode'}) if traffic_capable else frozenset()) |
                                                                         frozenset({'forcing_stop', 'plan_forcing_stop'}))
@@ -478,7 +480,8 @@ def starpilot_main():
         # Curve observes the press before SLC sees the release. A queued Curve press can still own the tap.
         curve_event = current_cruise_event(pending_curve_events, now_ns)
         slc_output = slc_lifecycle.step(sm, now_ns, pending_slc_actions, pending_slc_cruise, drive_changed=drive_changed,
-          wheel_override_blocked=wheel_override_blocked(force_stop_owner, curve_host, curve_backlog=bool(pending_curve_events)))
+          wheel_override_blocked=wheel_override_blocked(force_stop_owner, curve_host, curve_backlog=bool(pending_curve_events)),
+          brake_response=longitudinal_planner.slc_brake_response)
         cruise_ceiling = slc_output.result.ceiling if slc_output is not None else None
         if slc_output is not None:
           planner_status = slc_output.message
@@ -561,6 +564,8 @@ def starpilot_main():
         longitudinal_planner.gentle_curve_slowdown = nudge_preferences.gentle_curve_slowdown
         personality = "traffic" if traffic_mode is True else str(sm["selfdriveState"].personality)
         longitudinal_planner.personality_boost_scale = nudge_preferences.boost_scales.get(personality, 1.0)
+        longitudinal_planner.start_assist_scale = (start_assist_preferences.sample(now_ns)
+                                                   if start_assist_preferences is not None else 0.0)
         curve_result = update_curve_frame(longitudinal_planner, sm, CP, now_ns, host=curve_host,
                                           cruise_ceiling=cruise_ceiling,
                                           profile_tuning=profile_tuning,

@@ -10,6 +10,10 @@ from openpilot.starpilot.speed_limits import acceptance as acc
 from openpilot.starpilot.speed_limits import offset_document as od
 from openpilot.starpilot.speed_limits import selection as sel
 from openpilot.starpilot.speed_limits import speed_domain as sd
+from openpilot.starpilot.speed_limits.lower_timing import (
+  AUTO_OFFSET_KEY, AUTO_OFFSETS_S, DEFAULT_AUTO_OFFSET_S, DEFAULT_LOWER_DISTANCE_M, DEFAULT_LOWER_SECONDS, LOWER_DISTANCE_KEY,
+  LOWER_MODE_KEY, SAVED_DISTANCES_M, LowerMode, LowerTiming,
+)
 
 LABELS = {"Dashboard": sel.Source.DASHBOARD, "Map Data": sel.Source.MAP, "Maps": sel.Source.MAP, "Vision": sel.Source.VISION}
 SOURCE_PRIORITY_KEYS = ('SLCPriority1', 'SLCPriority2', 'SLCPriority3')
@@ -20,6 +24,12 @@ CONFIRMATION_BYTES = tuple(str(mode).encode() for mode in CONFIRMATION_CHOICES)
 ADVANCE_KEYS = ('SLCAdvanceHigherSeconds', 'SLCAdvanceLowerSeconds')
 ADVANCE_SECONDS = range(11)
 ADVANCE_BYTES = tuple(str(seconds).encode() for seconds in ADVANCE_SECONDS)
+# Adopt lower limits early: Off, Seconds before (SLCAdvanceLowerSeconds), Distance before (SLCAdvanceLowerDistance,
+# metres) or Auto (SLCAdvanceLowerAutoOffset, seconds before the sign at the new speed; negative is after).
+LOWER_MODE_BYTES = tuple(str(mode.value).encode() for mode in LowerMode)
+LOWER_DISTANCE_BYTES = tuple(str(metres).encode() for metres in SAVED_DISTANCES_M)
+AUTO_OFFSET_BYTES = tuple(str(seconds).encode() for seconds in AUTO_OFFSETS_S)
+LOWER_TIMING_KEYS = (LOWER_MODE_KEY, LOWER_DISTANCE_KEY, AUTO_OFFSET_KEY)
 
 PEDAL_OVERRIDE_KEY = 'SLCOverrideMode'
 PEDAL_OVERRIDE_CHOICES = ('Resume the adjusted limit', 'Hold the speed you reached', 'Use your SET speed')
@@ -44,12 +54,33 @@ class Settings:
   # Saved intent must still retire pending work when vehicle capabilities disable control.
   requested: bool = False
   advance_higher_seconds: int = 0
-  advance_lower_seconds: int = 0
+  # Adopt lower limits early: its mode and each mode's setting.
+  advance_lower: LowerTiming = LowerTiming()
   pedal_override: PedalOverride = PedalOverride.OFF
   wheel_override: bool = False
   # Tesla set-speed rule: SLC writes SET on this car (Comma can set speed on Tesla dashboard is on). The planner host
   # reads the switch; nothing saved under SLC's own keys sets it.
   set_speed_rule: bool = False
+
+  @property
+  def advance_lower_seconds(self) -> int:
+    """Seconds before a lower limit while Adopt lower limits early is Seconds before, else 0."""
+    return self.advance_lower.seconds if self.advance_lower.mode is LowerMode.SECONDS else 0
+
+
+def lower_timing(values: Mapping[str, object], seconds: int) -> LowerTiming:
+  """Saved lower-limit timing. No saved mode: a saved number of seconds means Seconds before (older settings).
+  A saved mode that cannot be read means Off, as the settings page shows it."""
+  if LOWER_MODE_KEY not in values:
+    mode = LowerMode.SECONDS if seconds else LowerMode.OFF
+  else:
+    mode = values[LOWER_MODE_KEY]
+    mode = LowerMode(mode) if type(mode) is int and mode in tuple(LowerMode) else LowerMode.OFF
+  distance = values.get(LOWER_DISTANCE_KEY, DEFAULT_LOWER_DISTANCE_M)
+  offset = values.get(AUTO_OFFSET_KEY, DEFAULT_AUTO_OFFSET_S)
+  return LowerTiming(mode, seconds if seconds in range(1, 11) else DEFAULT_LOWER_SECONDS,
+                     distance if type(distance) is int and distance in SAVED_DISTANCES_M else DEFAULT_LOWER_DISTANCE_M,
+                     offset if type(offset) is int and offset in AUTO_OFFSETS_S else DEFAULT_AUTO_OFFSET_S)
 
 
 def _bool(values: Mapping[str, object], key: str, default: bool = False) -> bool:
@@ -98,8 +129,9 @@ def parse(values: Mapping[str, object]) -> Settings:
     pedal_override = values.get(PEDAL_OVERRIDE_KEY, PedalOverride.SPEED_REACHED.value)
     if type(pedal_override) is not int or pedal_override not in (0, 1, 2):
       pedal_override = PedalOverride.OFF.value
+    timing = lower_timing(values, lower)
     return Settings(control, display, sel.SelectionPolicy(mode, slots, False), policy, offsets,
-                    requested=control, advance_higher_seconds=higher, advance_lower_seconds=lower,
+                    requested=control, advance_higher_seconds=higher, advance_lower=timing,
                     pedal_override=PedalOverride(pedal_override), wheel_override=values.get(WHEEL_OVERRIDE_KEY) is True)
   except (ValueError, OverflowError) as error:
     return _disabled(str(error))
@@ -118,6 +150,12 @@ def read_params(params) -> Settings:
     raw, readable = read_saved(params, key, 2)
     if readable and raw in ADVANCE_BYTES:
       values[key] = int(raw)
+  for key, allowed in zip(LOWER_TIMING_KEYS, (LOWER_MODE_BYTES, LOWER_DISTANCE_BYTES, AUTO_OFFSET_BYTES), strict=True):
+    raw, readable = read_saved(params, key, 4)
+    if readable and raw in allowed:
+      values[key] = int(raw)
+    elif raw is not None or not readable:
+      values[key] = None  # saved but unusable: Off for the mode, the default for the others
   try:
     with Path(params.get_param_path('SLCOffsetSchedule')).open('rb') as stream:
       raw_document = stream.read(od.MAX_DOCUMENT_BYTES + 1)

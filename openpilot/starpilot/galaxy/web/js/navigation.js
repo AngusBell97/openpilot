@@ -9,6 +9,7 @@ import { MapOperationsPanel } from "./map-operations.js"
 import { OfflineRoadMapsPanel } from "./offline-road-maps.js"
 import { GalaxySelect } from "./galaxy-select.js"
 import { reportSave } from "./save-feedback.js"
+import { refreshRestartNeeds } from "./restart-needs.js"
 import { ChoiceGroup, SourceCompare } from "./navigation-setup.js"
 
 export function searchUuid() {
@@ -438,6 +439,7 @@ export const NavigationPage = {
       if (!this.available || percent === null) return
       const saved = await this.reportSave(() => this.client.action('configure', { patch: { turnSlowdownPercent: percent } }))
       if (saved) this.slowdownDraft = null
+      refreshRestartNeeds()
     },
     async openGpsSetup() {
       this.selectTab('setup')

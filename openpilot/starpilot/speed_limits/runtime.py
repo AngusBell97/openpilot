@@ -19,6 +19,9 @@ from openpilot.starpilot.speed_limits import speed_domain as sd
 from openpilot.starpilot.speed_limits.runtime_settings import ADVANCE_SECONDS, Settings
 from openpilot.starpilot.speed_limits.map_observation import MapSource, copy_frame
 from openpilot.starpilot.speed_limits.advance import Advance
+from openpilot.starpilot.speed_limits.lower_timing import (
+  STOCK_CRUISE_RESPONSE, BrakeResponse, LowerMode, LowerTiming, offer_distance, response_valid,
+)
 from openpilot.starpilot.speed_limits.vision.observation import clock_pair_ns, vision_observation
 
 
@@ -132,6 +135,8 @@ class Runtime:
     # previous session's command may still be in flight.
     self.set_speed_rule = False
     self.set_speed_after_ns = 0
+    # How the hosting planner brakes toward a lower SLC cap; Auto takes a lower limit where that slowing must start.
+    self.brake_response = BrakeResponse()
     self._start_session(session_id or uuid.uuid4().hex, previous_limit)
 
   def reset(self) -> None:
@@ -193,12 +198,16 @@ class Runtime:
     self.state = replace(self.state, acceptance=acceptance, wheel_override_since_ns=0)
     self._ui_receipt = None
 
-  def update_advance(self, higher_seconds: int, lower_seconds: int) -> None:
+  def update_advance(self, higher_seconds: int, lower_seconds: int, *, lower_timing: LowerTiming | None = None) -> None:
     if any(type(seconds) is not int or seconds not in ADVANCE_SECONDS for seconds in (higher_seconds, lower_seconds)):
       raise ValueError('invalid SLC advance time')
-    self.settings = replace(self.settings, advance_higher_seconds=higher_seconds, advance_lower_seconds=lower_seconds)
+    if lower_timing is None:
+      lower_timing = LowerTiming(LowerMode.SECONDS, lower_seconds) if lower_seconds else LowerTiming()
+    elif not isinstance(lower_timing, LowerTiming):
+      raise ValueError('invalid SLC lower-limit timing')
+    self.settings = replace(self.settings, advance_higher_seconds=higher_seconds, advance_lower=lower_timing)
     encounter, pending = self.advance.encounter, self.state.acceptance.pending
-    if encounter is not None and (higher_seconds if encounter.speed_mps > encounter.from_mps else lower_seconds) == 0:
+    if encounter is not None and (higher_seconds == 0 if encounter.speed_mps > encounter.from_mps else lower_timing.mode is LowerMode.OFF):
       if (not encounter.crossed and pending is not None and
           pending.candidate.source == 'map' and pending.candidate.speed_mps == encounter.speed_mps):
         self.state = replace(self.state, acceptance=replace(self.state.acceptance,
@@ -307,6 +316,18 @@ class Runtime:
     self.set_speed_after_ns = event.observed_ns
     if self.commanded_acceptance == self.state.acceptance.accepted and self.state.override is not None:
       self.state = replace(self.state, override=replace(self.state.override, applied_selected_mps=event.selected_mps))
+
+  def _end_engagement(self) -> None:
+    """Tesla set-speed rule: openpilot is disengaged, so the car's SET starts again at the next engagement. The driver's held SET
+    and the record of what SLC last wrote belong to the engagement that ended: the next one gets the accepted limit
+    plus offset as soon as there is a current reading, even when Maps had no road at the moment of engaging."""
+    if self.commanded_acceptance is not None or self.command_status:
+      self.commanded_acceptance = None
+      self.command_status = ''
+      self.command_interrupted = False
+    override = self.state.override
+    if override is not None and (override.persistent_selected_mps is not None or override.applied_selected_mps is not None):
+      self.state = replace(self.state, override=replace(override, persistent_selected_mps=None, applied_selected_mps=None))
 
   def _set_speed_ready(self, sm) -> bool:
     # Trust SET only once carState is newer than card's answer to the last command (or that command's expiry).
@@ -500,10 +521,11 @@ class Runtime:
       current_unresolved = (current is not None and current.source == 'map' and current.speed_mps not in (
                               accepted.candidate.speed_mps if accepted is not None else None,
                               rejected.speed_mps if rejected is not None else None))
+      speed = float(car_state.vEgo) if ego_valid else None
       proposals = self.advance.propose(observations, policy, self.map_source.upcoming,
         current_way_id=self.map_source.way_id, higher_seconds=self.settings.advance_higher_seconds,
-        lower_seconds=self.settings.advance_lower_seconds,
-        speed_mps=float(car_state.vEgo) if ego_valid else None,
+        lower_reach_m=self._lower_reach_m(speed, frame.filtered_ego_delta_mps or 0., authority.owner),
+        speed_mps=speed,
         standstill=bool(car_state.standstill) or str(car_state.gearShifter) == 'reverse',
         can_offer=self.settings.enabled and authority.can_control and not host.force_decel and not stock_slc,
         confirmation_active=authority.can_control, now_ns=now_ns, pending=self.state.acceptance.pending, live=current,
@@ -517,6 +539,24 @@ class Runtime:
       self.state = replace(self.state, acceptance=replace(self.state.acceptance, accepted=self.history_limit))
     return replace(frame, adoption_observations=proposals, confirmation_started_ns=self.advance.started_ns,
                    preview_reverted=preview_reverted)
+
+  def _lower_reach_m(self, speed: float | None, ego_delta: float, owner: acc.LongitudinalOwner) -> float | None:
+    """How far before a lower Maps boundary its limit may be taken (Adopt lower limits early)."""
+    timing, upcoming = self.settings.advance_lower, self.map_source.upcoming
+    if timing.mode is LowerMode.OFF:
+      return None
+    target = None
+    if timing.mode is LowerMode.AUTO and upcoming is not None and upcoming.observation.candidate is not None:
+      # Auto plans down to the speed that will be held: the new limit plus its offset, in physical speed.
+      adjusted = sd.adjusted_limit(upcoming.observation.candidate.speed_mps, self.settings.offsets, minimum_target_mps=ego_delta)
+      target = adjusted - ego_delta if adjusted is not None else None
+    response = self.brake_response
+    if owner is acc.LongitudinalOwner.CRUISE_BUTTONS:
+      response = STOCK_CRUISE_RESPONSE  # the car's own cruise slows to the new SET
+    elif self.set_speed_rule:
+      # SET itself steps down, so the planner brakes on the plain speed error, without the eased onset under a cap.
+      response = replace(response, response_s=1.0, onset_jerk=None)
+    return offer_distance(timing, speed=speed, target=target, response=response)
 
   def _action(self, request: Action | None, now_ns: int) -> tuple[acc.DriverAction | None, acc.AdoptRequest | None, int | None]:
     if request is None or request.session_id != self.session_id or request.kind not in ("accept", "reject", "adopt"):
@@ -544,10 +584,16 @@ class Runtime:
     return acc.DriverAction(self.session_id, action_id, request.decision_id, kind, request.observed_ns), None, action_id
 
   def step(self, sm, CP, *, now_ns: int, now_boot_ns: int | None = None, request: Action | None = None,
-           cruise_event: CruiseEvent | None = None, confirmation_grace_ns: int = 0, wheel_override_blocked: bool = False) -> Output:
+           cruise_event: CruiseEvent | None = None, confirmation_grace_ns: int = 0, wheel_override_blocked: bool = False,
+           brake_response: BrakeResponse | None = None) -> Output:
     # Tesla set-speed rule: on a Model 3/Y whose software SET is mirrored to the car, SLC writes SET (limit plus
     # offset) through card instead of capping beneath it. The planner host follows the saved switch.
     self.set_speed_rule = bool(self.settings.set_speed_rule and tesla_set_speed_selected(CP))
+    self.brake_response = brake_response if response_valid(brake_response) else BrakeResponse()
+    # A current selfdriveState saying openpilot is disengaged (not a stale or missing one) ends the engagement.
+    disengaged = self.set_speed_rule and _fresh(sm, 'selfdriveState', now_ns) and not sm['selfdriveState'].enabled
+    if disengaged:
+      self._end_engagement()
     old_pending = self.state.acceptance.pending
     if self.command_status == 'issued' and now_ns > self.command_expiry_ns:
       self.command_status = 'expired'
@@ -610,7 +656,8 @@ class Runtime:
         self.ledger = action_result.state
       completed = arb.step(self.ledger, arb.CompleteAction(self.session_id, action_id), now_ns=now_ns)
       self.ledger = completed.state
-    command = self._command(result, frame, sm, now_ns, old_pending, action, adopt) if self.set_speed_rule else None
+    # No SET write while disengaged: card could not apply it, and the next engagement starts afresh (_end_engagement).
+    command = self._command(result, frame, sm, now_ns, old_pending, action, adopt) if self.set_speed_rule and not disengaged else None
     result = replace(result, state=self.state)
     message = self._message(now_ns, result, sm, frame)
     if action_result is not None and action_result.status == 'resolved':

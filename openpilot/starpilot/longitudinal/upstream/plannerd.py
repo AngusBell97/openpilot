@@ -2,6 +2,7 @@
 import os
 import time
 from collections import deque
+from dataclasses import replace
 
 from opendbc.car.structs import car
 from openpilot.common.params import Params
@@ -17,6 +18,7 @@ from openpilot.starpilot.longitudinal.upstream.planner import LongitudinalPlanne
 from openpilot.starpilot.speed_limits.planner_host import (
   SLC_ACTIONS, SLC_CRUISE_EVENTS, SavedSlcLifecycle, action_from_message, cruise_event_from_message, receive_slc_events,
 )
+from openpilot.starpilot.speed_limits.lower_timing import UPSTREAM_RESPONSE
 import openpilot.cereal.messaging as messaging
 
 
@@ -31,6 +33,9 @@ def main():
   ldw = LaneDepartureWarning()
   from openpilot.starpilot.longitudinal.developer_tuning import read_tuning
   longitudinal_planner = LongitudinalPlanner(CP, developer_tuning=read_tuning(params, CP))
+  # This planner brakes toward a lower SLC cap at the speed error itself, down to -1.2 m/s^2 (SLC Auto lower-limit timing).
+  delay = longitudinal_planner.action_delay_override
+  brake_response = replace(UPSTREAM_RESPONSE, delay_s=min(max(float(CP.longitudinalActuatorDelay if delay is None else delay), 0.), 2.))
   replay = 'REPLAY' in os.environ
   conditional = ConditionalPlannerHost(params) if feature_enabled(params, CP, 'conditional', os.environ) else None
   slc = SavedSlcLifecycle(params, CP, os.environ) if slc_transport_capable(CP, os.environ) else None
@@ -84,7 +89,8 @@ def main():
               elif clocks is not None and kind == 'conditionalModeCycle':
                 pending_ui.append(event)
 
-        output = slc.step(sm, now_ns, pending_actions, pending_cruise, drive_changed=drive_changed) if slc is not None else None
+        output = (slc.step(sm, now_ns, pending_actions, pending_cruise, drive_changed=drive_changed, brake_response=brake_response)
+                  if slc is not None else None)
         ceiling = output.result.ceiling if output is not None else None
         status = output.message if output is not None else None
         longitudinal_planner.update(sm, cruise_ceiling=ceiling)

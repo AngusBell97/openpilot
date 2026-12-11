@@ -20,20 +20,25 @@ owns a software SET that is mirrored to the car, and SLC writes that SET instead
   The runtime issues one `slcCruiseCommand`; card applies it only while the planner state, the source
   and SET are still what the planner saw (`physical_actions.command_applicable`), and answers with a
   `commandApplied` or `commandRejected` cruise event. An unanswered or refused command is issued
-  again while SET has not moved.
+  again while SET has not moved. Disengaging ends the engagement: a new one gets the accepted limit
+  plus offset as soon as there is a current reading, even when the source had none at the moment of
+  engaging and the limit was written before (`runtime._end_engagement`).
 - No planner cap is published (`hasCeiling` stays false). The sign's green outline means SET equals
   the accepted limit plus offset.
-- A SET change by the driver holds until the accepted limit changes (`overrides.py`) and shows as
-  OVERRIDE. A higher limit that is still below the driver's SET leaves it alone. A source gap leaves
-  SET where it is.
+- A SET change by the driver holds until the accepted limit changes or openpilot disengages
+  (`overrides.py`) and shows as OVERRIDE. A higher limit that is still below the driver's SET leaves it
+  alone. A source gap leaves SET where it is.
 - **After an accelerator override** is applied by card, which owns SET here
   (`tesla_set_speed_card.pedal_hold`). With **Hold the speed you reached**, lifting off above both SET
   and the accepted limit plus offset makes the highest speed reached the new SET, as the driver's own
-  change, so it holds until the limit changes like a scroll. The other two choices return to SET.
+  change, so it holds until the limit changes like a scroll. A lower limit accepted during the press
+  (an early one before its sign, or the sign itself) is not overridden: SET stays at the new limit.
+  The other two choices return to SET.
 - The adopt action puts SET back to the current limit plus offset. Accepting a pending limit writes it.
 - A written SET is felt at once, so automatic adoption waits 3 seconds and a different limit from
   another source must hold for 2 seconds first (`acceptance.AUTOMATIC_ADOPTION_NS`, `SOURCE_SWITCH_NS`).
-  An explicit adopt skips both waits.
+  An explicit adopt skips both waits. A source gap (no reading, or a stale one) pauses the 3 second wait
+  instead of restarting it, so the same number returning keeps the time already counted.
 - **Adopt limits early** writes SET early. An early Maps preview is offered the chosen number of
   seconds ahead, so it is adopted when offered, without the 3 second wait, and written like any
   accepted limit. Card binds that command to Maps and the upcoming boundary instead of the road's
@@ -143,11 +148,28 @@ only, or `4` for Lower only.
 
 ## Optional early adoption
 
-The existing SLC settings page offers **Adopt higher limits early** and
-**Adopt lower limits early**: each is Off by default, or 1–10 whole seconds
-(`SLCAdvanceHigherSeconds` and `SLCAdvanceLowerSeconds`). Direction follows the
-posted upcoming limit relative to the current mapped limit, before offsets.
-Other sources keep their current-limit behavior.
+The existing SLC settings page offers **Adopt higher limits early**: Off by default, or 1–10
+whole seconds (`SLCAdvanceHigherSeconds`). **Adopt lower limits early** (`SLCAdvanceLowerMode`)
+is Off, **Seconds before**, **Distance before** or **Auto**, and the row below it sets the chosen
+mode: 1–10 seconds (`SLCAdvanceLowerSeconds`, default 3), 50–500 m or 200–1600 ft (`SLCAdvanceLowerDistance`,
+saved in metres, default 200 m), or for Auto where to reach the new limit (`SLCAdvanceLowerAutoOffset`: whole seconds at
+the new speed before the sign, negative after, default at the sign). Without a saved mode, a saved
+number of seconds means Seconds before. Direction follows the posted upcoming limit relative to the
+current mapped limit, before offsets. Other sources keep their current-limit behavior.
+
+**Auto** ([`lower_timing.py`](lower_timing.py)) takes a lower limit where slowing has to start for the
+car to be down to the new limit plus offset at the target point, then lets the planner slow as it always
+does. The distance needed is found by stepping through the hosting planner's own braking rule after the
+target steps down: the speed error divided by its response time, no more than its braking allowance
+(personality, braking response and traffic floors), reached and released at its jerk limits, after the
+actuator delay; within 0.2 m/s of the target counts as there. The planner reports that rule
+(`LongitudinalPlanner.slc_brake_response`; the upstream planner has a fixed one). Under the Tesla set-speed
+rule SET steps down instead of a cap, so the planner brakes on the plain speed error; button-cruise cars use
+an assumed rule for the car's own cruise. The point is worked out again every frame until the limit is
+taken. A target point after the sign that the car would reach without slowing before the sign takes the
+limit at the sign as usual. With Confirm limits on, the prompt appears at that point and slowing starts
+when it is accepted. Maps previews boundaries only up to 500 m ahead, so a large drop with soft braking
+(for example 70 to 50 mph at 0.5 m/s^2) is taken when the preview appears and reaches the sign fast.
 An ordered source list without Maps ignores map readings and previews. Removing
 Maps retires an in-progress preview and returns to the selected sources' normal
 adoption and previous-limit fallback rules.
@@ -281,7 +303,8 @@ physical AOL lateral toggle. The onroad screen adds no new control.
 ## Source and action qualification
 
 Source selection, registered vehicle capabilities, strict saved-setting decoding,
-Dashboard parser freshness, Maps road qualification, and Vision clock/inference
+Dashboard parser freshness, Maps road qualification (a way mapd selected as `current`, `predicted` or
+`possible`: each is the sole road in its ambiguity envelope; `extended` is not taken), and Vision clock/inference
 checks remain in their source adapters. Vision still requires its separate display
 and control qualification. Online providers are not connected as live control
 sources. See [selection](SELECTION.md), [Maps](MAP_SOURCE.md), and the pinned camera

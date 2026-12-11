@@ -139,7 +139,7 @@ class CruiseActionConsumer:
       if kind not in ("cruiseIncrease", "cruiseDecrease", "cruiseSet", "cruiseStep") or not msg.valid:
         return False
       if kind == "cruiseStep" and (not getattr(helper, 'tesla_set_speed', False) or getattr(helper, 'tesla_direct_steps', False)):
-        return False  # card counts the driver's steps itself (apply_driver_steps): never both
+        return False  # card counts the driver's steps itself (tesla_set_speed_card.apply_driver_steps): never both
       request = msg.slcAction.controllerCruise
       drive = int(sm["deviceState"].startedMonoTime)
       if drive != self.drive:

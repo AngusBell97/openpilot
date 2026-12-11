@@ -564,7 +564,7 @@ def test_time_only_lifecycle_refresh_keeps_session_decision_deadline_and_decline
   assert not crossed.message.slcState.hasPending
 
 
-@pytest.mark.parametrize('key', ADVANCE_KEYS)
+@pytest.mark.parametrize('key', (ADVANCE_KEYS[0], 'SLCAdvanceLowerMode'))
 def test_existing_settings_owner_saves_guards_and_repairs_each_timing_option(tmp_path, key):
   from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
   from openpilot.starpilot.ui.feature_settings_state import row_change, row_default
@@ -581,14 +581,17 @@ def test_existing_settings_owner_saves_guards_and_repairs_each_timing_option(tmp
     return next(item for item in rows() if item.key == key)
   keys = [item.key for item in rows()]
   assert keys.index(ADVANCE_KEYS[0]) == keys.index('SLCConfirmation')+1
-  assert keys.index(ADVANCE_KEYS[1]) == keys.index(ADVANCE_KEYS[0])+1
-  assert 'SLCAdvanceSeconds' not in keys
+  # Lower limits have a mode (Off, Seconds before, Distance before, Auto); its own setting shows only once chosen.
+  assert keys.index('SLCAdvanceLowerMode') == keys.index(ADVANCE_KEYS[0])+1
+  assert 'SLCAdvanceSeconds' not in keys and ADVANCE_KEYS[1] not in keys
   assert row().available and row().value == 'Off'
   request = row_change(row())
   assert request is not None
   assert owner.apply(request)
   settings = read_params(params)
-  assert (settings.advance_higher_seconds, settings.advance_lower_seconds) == ((1, 0) if key == ADVANCE_KEYS[0] else (0, 1))
+  assert (settings.advance_higher_seconds, settings.advance_lower_seconds) == ((1, 0) if key == ADVANCE_KEYS[0] else (0, 3))
+  if key != ADVANCE_KEYS[0]:
+    assert ADVANCE_KEYS[1] in [item.key for item in rows()], 'Seconds before shows its seconds row'
   assert not owner.apply(request)
   request = row_change(row())
   assert request is not None

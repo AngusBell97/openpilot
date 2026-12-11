@@ -77,6 +77,7 @@ from openpilot.starpilot.ui.runtime_software import deliver_software
 from openpilot.starpilot.ui.network_panel import NetworkPanelBridge
 from openpilot.starpilot.ui.slc_action_dispatch import SlcActionDispatcher
 from openpilot.starpilot.ui.onroad_state import AlertSize, BorderSignals, OnroadRequest, OnroadState, SlcUiRequest, is_personality_notice
+from openpilot.starpilot.ui.follow_set import ALERT_TYPE as FOLLOW_SET_ALERT, FOLLOW_SET, follow_set_action
 from openpilot.starpilot.ui.onroad_favorites import OnroadFavorites
 from openpilot.starpilot.ui.onroad_dm import DriverMonitorLayer
 from openpilot.starpilot.favorites.owner import FavoritesOwner
@@ -370,7 +371,10 @@ class StarShellSession(TeslaSpeedActions):
     state = self.snapshot(ShellMode.ONROAD).onroad
     camera_allowed = (self.profile != Profile.COMPACT or not state.reversing or
                       state.appearance.camera_view in (CameraViewChoice.NONE, CameraViewChoice.DRIVER))
-    alert_allowed = state.alert.size == AlertSize.NONE or allow_personality_notice and is_personality_notice(state.alert)
+    # Set Following Distance to Current's notice only reports a press, so it never holds back another button; the
+    # personality buttons also act while their own notice is showing.
+    alert_allowed = (state.alert.size == AlertSize.NONE or state.alert.alert_type == FOLLOW_SET_ALERT or
+                     allow_personality_notice and is_personality_notice(state.alert))
     return bool(state.camera_available and alert_allowed and camera_allowed)
 
   def _bookmark_authority(self) -> bool:
@@ -547,6 +551,7 @@ class StarShellSession(TeslaSpeedActions):
           target_mps=float(value) * (1 / 3.6 if metric else 0.44704)))
       actions[SET_SPEED] = FavoriteAction(SET_SPEED, "Set Speed To", available=current and not ui_state.params.get_bool("SafeMode"),
         reason="Active software cruise required; speed uses device units", token=repr((drive, current)), invoke_value=set_speed)
+    actions[FOLLOW_SET] = follow_set_action(self, drive)
     return self._tesla_favorite_actions(actions, drive)
 
   def _poll_projection_bookmark(self, now_ns):
@@ -1943,6 +1948,7 @@ class StarMainLayout(MainLayout):
     except Exception:
       self._native_onroad.close()
       raise
+    self.star.adapter.software_update = self._large_panels[Destination.SOFTWARE]._direct_update
     self.page = StarShellPage(self.star, ShellMode.HOME, on_background_tap=self._on_background_tap)
     device_scroller = self._large_panels[Destination.DEVICE]._scroller
     device_scroller._items.remove(self._large_panels[Destination.DEVICE]._power_off_btn)

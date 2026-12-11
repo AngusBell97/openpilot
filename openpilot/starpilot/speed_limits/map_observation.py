@@ -10,6 +10,10 @@ from openpilot.starpilot.speed_limits.map_source import copy_frame as copy_frame
 
 
 _LEGACY_KPH_TO_MPS = .277778
+# mapd publishes a way only when it is the sole road in its ambiguity envelope and passes the narrow threshold.
+# 'current' is that road again; 'predicted' is it as the expected continuation and 'possible' is it as the first
+# match after a gap (the next sample is 'current'). 'extended' (outside the narrow threshold) is not taken.
+QUALIFIED_SELECTIONS = frozenset(('current', 'predicted', 'possible'))
 _MAX_LEGACY_SPEED = acc.float32(250 * _LEGACY_KPH_TO_MPS)
 
 
@@ -54,7 +58,7 @@ class MapSource:
       return evidence.observation
     accepted = self.tracker.diagnostic(now_boot_ns=now_boot_ns).frame
     if (evidence.kind not in ('matched_limit_unqualified', 'matched_no_limit_unqualified') or accepted is None or
-        accepted.way_selection != 'current' or
+        accepted.way_selection not in QUALIFIED_SELECTIONS or
         any(type(value) is not str or not 0 < len(value) <= 256 or not value.strip() or
             any(ord(c) < 32 for c in value) for value in (drive_session, car_fingerprint))):
       # Missing speed metadata, coverage/GPS loss and ambiguous/lookahead ways

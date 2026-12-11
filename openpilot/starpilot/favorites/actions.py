@@ -18,6 +18,9 @@ SCREEN_OFF = "__starpilot_controller_action__:toggle_screen_off"
 TRAFFIC = "__starpilot_controller_action__:traffic_mode"
 SWITCHBACK = "__starpilot_controller_action__:switchback_mode"
 CYCLE_PERSONALITY = "__starpilot_controller_action__:cycle_driving_personality"
+# Set Following Distance to Current (ui/follow_set.py): a button on the car's own controls.
+FOLLOW_SET = "__starpilot_controller_action__:set_following_to_current"
+FOLLOW_SET_LABEL = "Set Following Distance to Current"
 
 # Saved preference shortcuts retain the current owner's authority and dependencies.
 FEATURE_KEYS = {

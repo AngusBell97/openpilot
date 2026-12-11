@@ -30,7 +30,8 @@ from openpilot.starpilot.longitudinal.accel_profile import A_CRUISE_MAX_VALS_TRA
 from openpilot.starpilot.longitudinal.profile_runtime import TRAFFIC_CRUISE_BRAKE_MAGNITUDE
 from openpilot.starpilot.longitudinal.lead_approach_runtime import KEY as LEAD_APPROACH_KEY
 from openpilot.starpilot.longitudinal.lead_takeoff_preferences import KEY as LEAD_TAKEOFF_KEY
-from openpilot.starpilot.longitudinal.encouragement import BOOST_DEFAULT_PERCENT, BOOST_KEYS, BOOST_STRENGTH_KEYS, KEY as NUDGE_KEY, MAX_BOOST_PERCENT
+from openpilot.starpilot.longitudinal.start_assist import KEY as START_ASSIST_KEY, STRENGTH_KEY as START_ASSIST_STRENGTH_KEY
+from openpilot.starpilot.longitudinal.encouragement import BOOST_KEYS, BOOST_STRENGTH_KEYS, KEY as NUDGE_KEY, MAX_BOOST_PERCENT
 from openpilot.starpilot.longitudinal.downhill_coast import KEY as DOWNHILL_KEY, SURPLUS_KEY
 from openpilot.selfdrive.car.cruise import LOW_SPEED_CRUISE_ON_SET
 from openpilot.starpilot.longitudinal.planner_selection import KEY as PLANNER_SELECTION_KEY, save_selection
@@ -65,7 +66,7 @@ from openpilot.starpilot.lateral.torque_settings import DOCUMENT_KEY, LEGACY_KEY
 from openpilot.starpilot.ui.torque_feature import TorqueFeature
 from openpilot.starpilot.ui.controller_feature import ControllerFeature, SETUP_ACTION
 from openpilot.starpilot.ui.slc_offset_feature import SlcOffsetOwner
-from openpilot.starpilot.ui.slc_policy_feature import SLC_ADVANCE_CHOICES, policy_rows
+from openpilot.starpilot.ui.slc_policy_feature import LOWER_TIMING_KEYS, SLC_ADVANCE_CHOICES, lower_timing_value, policy_rows
 from openpilot.starpilot.longitudinal.profile_preferences import read_document_value, read_profile_health
 from openpilot.starpilot.ui.long_profile_feature import (
   LongProfileFeature,
@@ -75,7 +76,7 @@ from openpilot.starpilot.ui.long_profile_feature import (
   preset_label,
   preset_value,
 )
-from openpilot.starpilot.ui.traffic_feature import TrafficFeature, EDIT_KEYS as TRAFFIC_EDIT_KEYS
+from openpilot.starpilot.ui.traffic_feature import TrafficFeature, EDIT_KEYS as TRAFFIC_EDIT_KEYS, FOLLOW as TRAFFIC_FOLLOW
 from openpilot.starpilot.ui.cruise_steps_feature import CRUISE_KEYS, apply_cruise, apply_reverse_cruise, cruise_rows
 from openpilot.starpilot.ui.lane_change_feature import LaneChangeFeature, KEYS as LANE_CHANGE_KEYS
 from openpilot.starpilot.ui.conditional_feature import BUTTON_PREFIX, ConditionalFeature
@@ -104,7 +105,7 @@ from openpilot.starpilot.curve_speed.actions import ACTION_KEYS as CURVE_ACTION_
 from openpilot.starpilot.controllers.toyota_cruise import capability as toyota_cruise_capability
 
 
-GLOBAL_BOOL_PREFERENCES = frozenset((LEAD_APPROACH_KEY, LEAD_TAKEOFF_KEY, NUDGE_KEY, LOW_SPEED_CRUISE_ON_SET,
+GLOBAL_BOOL_PREFERENCES = frozenset((LEAD_APPROACH_KEY, LEAD_TAKEOFF_KEY, START_ASSIST_KEY, NUDGE_KEY, LOW_SPEED_CRUISE_ON_SET,
                                      "DisengageOnAccelerator", AGGRESSIVE_COOLING_KEY))
 
 
@@ -886,6 +887,24 @@ class FeatureSettingsOwner:
       self._snapshot_vehicle.reset(vehicle_token)
       self._snapshot_reads.reset(token)
 
+  def _default_follow_rows(self, name: str, *, configurable: bool, system_long: bool, parked: bool) -> list[FeatureRow]:
+    """The values StarPilot Default following runs on (profile_runtime.resolve, traffic_follow_seconds), shown under the
+    Following preset while it is StarPilot Default, the way Custom shows its points (Angus, 5 Dec 2026). Traffic's
+    low-speed follow also applies while Custom Driving Profiles is Off."""
+    if name == "traffic":
+      return [row for row in self.traffic_profiles.rows(configurable, system_long, repair_allowed=parked) if row.key == TRAFFIC_FOLLOW]
+    allowed = configurable and system_long
+    health = read_profile_health(self.params)
+    rows = []
+    for suffix, label in (("Follow", "Low-speed follow"), ("FollowHigh", "High-speed follow")):
+      key = name.title() + suffix
+      number_row = self._number_row(key, label, allowed)
+      rows.append(replace(number_row, reason=VALUE_HELP[suffix] if number_row.available else number_row.reason)
+                  if health.values[key].readable else
+                  FeatureRow(key, label, "Invalid saved value", health.values[key].raw,
+                             reason="Saved source unreadable or too large"))
+    return rows
+
   def _build_snapshot(self, page: str, *, parked: bool, system_long: bool, lateral_context: bool, metric: bool,
                       configure_while_driving: bool = False) -> FeatureSettingsState:
     del metric  # The persisted unit file, including invalid bytes, owns offset labels.
@@ -1174,7 +1193,8 @@ class FeatureSettingsOwner:
       force_enabled, _, _ = self._value("ForceStops")
       rows.append(self._bool_row(
         "ForceStops", "Enhanced Stops", allowed or (force_enabled == "1" and self.authority("preferences")),
-        reason="Improves stopping behavior at traffic lights and enables automatic stopping at detected stop signs. Press the accelerator to continue."))
+        reason=("Improves stopping behavior at traffic lights and enables automatic stopping at detected stop signs. Press the accelerator to continue."
+                if system_long else "Inactive with factory cruise. Enhanced Stops requires StarPilot longitudinal control.")))
       offset_row = self._number_row("ForceStopDistanceOffset", "Stop Distance Adjustment", allowed and force_enabled == "1")
       rows.append(replace(offset_row, default_reset_available=allowed and parked and offset_row.step > 0,
                           reason="Positive values stop farther forward; negative values stop earlier"))
@@ -1185,6 +1205,12 @@ class FeatureSettingsOwner:
       rows.append(self._bool_row(LEAD_TAKEOFF_KEY, "Faster Takeoffs", self.authority("preferences"),
                                 reason="Improves launches from a stop and responds sooner when a lead starts moving. " +
                                        "Selected acceleration profiles, stop detection and vehicle limits still apply."))
+      assist = self._bool_row(START_ASSIST_KEY, "Traffic Light Start Assist", self.authority("preferences"),
+                              reason="Gets the car rolling sooner from a full stop with no car within 20 m in Experimental.")
+      rows.append(assist)
+      if assist.value == "On":
+        rows.append(self._number_row(START_ASSIST_STRENGTH_KEY, "Start Assist Strength",
+                                     allowed and self._value(PLANNER_SELECTION_KEY)[0] == "1"))
       rows.append(self._bool_row(NUDGE_KEY, "Add Extra Boost", self.authority("preferences")))
       downhill_allowed = allowed and self.authority("long") and self._value(PLANNER_SELECTION_KEY)[0] == "1"
       downhill = self._bool_row(DOWNHILL_KEY, "Coast Downhills", downhill_allowed,
@@ -1247,7 +1273,7 @@ class FeatureSettingsOwner:
       rows.append(self._number_row(BOOST_KEYS["traffic"], "End to End Boost Strength",
                                    configurable and system_long and self._value(PLANNER_SELECTION_KEY)[0] == "1",
                                    level=SettingLevel.ADVANCED))
-      rows.extend(self.traffic_profiles.rows(configurable, system_long, repair_allowed=parked))
+      rows.extend(row for row in self.traffic_profiles.rows(configurable, system_long, repair_allowed=parked) if row.key != TRAFFIC_FOLLOW)
       for category in PRESETS:
         rows.append(FeatureRow("", category.title(), ""))
         rows.extend(self.snapshot(f"traffic/{category}", parked=parked, system_long=system_long, lateral_context=lateral_context, metric=False,
@@ -1262,12 +1288,13 @@ class FeatureSettingsOwner:
       if boost.source is None:
         legacy = self._finite(self._raw(BOOST_KEYS[page]))
         if legacy is not None:
-          percent = legacy * BOOST_DEFAULT_PERCENT[page] / 100.0 if 0.0 <= legacy <= MAX_BOOST_PERCENT else 0.0
+          # The old slider already used this scale on this build (Angus, 1 Dec 2026), so it carries over as is
+          percent = legacy if 0.0 <= legacy <= MAX_BOOST_PERCENT else 0.0
           boost = replace(boost, value=str(round(percent, 3)))
       rows.append(boost)
       health = read_profile_health(self.params)
+      # Low/high-speed follow sit under Following (_default_follow_rows).
       for suffix, label in (
-        ("Follow", "Low-speed follow"), ("FollowHigh", "High-speed follow"),
         ("JerkAcceleration", "Acceleration jerk"), ("JerkDeceleration", "Deceleration jerk"),
         ("JerkSpeed", "Speed jerk"), ("JerkSpeedDecrease", "Speed decrease jerk"), ("JerkDanger", "Danger jerk")):
         key = name + suffix
@@ -1304,6 +1331,9 @@ class FeatureSettingsOwner:
                                raw, tuple(preset_label(choice) for choice in choices) if valid else (),
                                available=allowed, capability=capability, dependencies=traffic_dependencies, reason=CATEGORY_HELP[category],
                                default_value=preset_label(default_personality_profiles(False, False)[name][category]["preset"])))
+        if category == "following" and (not valid or config["preset"] == "dom_default" or
+                                        name == "traffic" and self._value("CustomPersonalities")[0] != "1"):
+          rows.extend(self._default_follow_rows(name, configurable=configurable, system_long=system_long, parked=parked))
         if config["preset"] == "custom" and valid:
           curve = config["curve"]
           cp = self.vehicle_params()
@@ -1327,9 +1357,10 @@ class FeatureSettingsOwner:
             point = curve[index]
             unit = "s" if category == "following" else "m/s²"
             rows.append(FeatureRow(f"{LONG_PREFIX}{name}:{category}:{index}", f"{speed} mph point", str(point), raw,
-                                   step=0.05, minimum=low, maximum=high, unit=unit,
+                                   # Following times move in 0.1 s steps (Angus, 5 Dec 2026).
+                                   step=0.1 if category == "following" else 0.05, minimum=low, maximum=high, unit=unit,
                                    available=allowed,
-                                   reason="Following time; higher values leave more space" if category == "following" else
+                                   reason="" if category == "following" else
                                           "Acceleration limit; higher values allow stronger acceleration" if category == "acceleration" else
                                           "Braking magnitude; higher values allow stronger braking",
                                    capability=capability, dependencies=traffic_dependencies,
@@ -1534,9 +1565,11 @@ class FeatureSettingsOwner:
     elif key.startswith(LONG_PREFIX):
       source_key = PERSONALITY_PROFILES_PARAM
       group = "long"
-    elif key in BOOL_DEFAULTS or key in FLOAT_SPECS or key in (*SOURCE_PRIORITY_KEYS, *ADVANCE_KEYS, 'SLCConfirmation', PEDAL_OVERRIDE_KEY):
+    elif key in BOOL_DEFAULTS or key in FLOAT_SPECS or key in (*SOURCE_PRIORITY_KEYS, *ADVANCE_KEYS, *LOWER_TIMING_KEYS, 'SLCConfirmation',
+                                                                PEDAL_OVERRIDE_KEY):
       source_key = key
-      long_key = (key in ("CustomPersonalities", "ForceStops", "ForceStopDistanceOffset", DOWNHILL_KEY, SURPLUS_KEY, *DRIVE_MODE_KEYS) or
+      long_key = (key in ("CustomPersonalities", "ForceStops", "ForceStopDistanceOffset", DOWNHILL_KEY, SURPLUS_KEY,
+                          START_ASSIST_STRENGTH_KEY, *DRIVE_MODE_KEYS) or
                   "Personality" in key or key.endswith(("Follow", "FollowHigh")) or "Jerk" in key)
       if key in ("ShowSpeedLimits", "AlwaysAllowUploads", *SOURCE_PRIORITY_KEYS) or (key == "ForceStops" and request.value == "Off"):
         group = "preferences"
@@ -1585,7 +1618,7 @@ class FeatureSettingsOwner:
         return False
       if key == "ForceStopDistanceOffset" and self._value("ForceStops")[0] != "1" and not (reset_default and float(request.value) == float(self._default(key))):
         return False
-      if key in (*BOOST_STRENGTH_KEYS.values(), BOOST_KEYS["traffic"]) and self._value(PLANNER_SELECTION_KEY)[0] != "1":
+      if key in (*BOOST_STRENGTH_KEYS.values(), BOOST_KEYS["traffic"], START_ASSIST_STRENGTH_KEY) and self._value(PLANNER_SELECTION_KEY)[0] != "1":
         return False
       if key in (DOWNHILL_KEY, SURPLUS_KEY) and (self._value(PLANNER_SELECTION_KEY)[0] != "1" or
           key == SURPLUS_KEY and self._value(DOWNHILL_KEY)[0] != "1"):
@@ -1684,6 +1717,11 @@ class FeatureSettingsOwner:
             (not valid or raw is not None and raw not in ADVANCE_BYTES)):
           return False
         encoded = str(SLC_ADVANCE_CHOICES.index(request.value))
+      elif key in LOWER_TIMING_KEYS:
+        number = lower_timing_value(key, request.value)
+        if number is None:
+          return False
+        encoded = str(number)
       elif key == PEDAL_OVERRIDE_KEY:
         if request.value not in PEDAL_OVERRIDE_CHOICES or (
             request.value != PEDAL_OVERRIDE_CHOICES[PedalOverride.OFF] and request.expected not in (None, *PEDAL_OVERRIDE_BYTES)):
@@ -1791,7 +1829,7 @@ class FeatureSettingsOwner:
         return result.committed and result.verified
       if source_key in BOOL_DEFAULTS:
         self.params.put_bool(source_key, encoded == "1", block=True)
-      elif source_key in (*ADVANCE_KEYS, 'SLCConfirmation', PEDAL_OVERRIDE_KEY):
+      elif source_key in (*ADVANCE_KEYS, *LOWER_TIMING_KEYS, 'SLCConfirmation', PEDAL_OVERRIDE_KEY):
         self.params.put(source_key, int(encoded), block=True)
       elif source_key == AOL_THRESHOLD:
         self.params.put(source_key, encoded, block=True)

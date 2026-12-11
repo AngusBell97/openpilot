@@ -27,6 +27,7 @@ class Receiver:
     self.session = ''
     self.last_id = 0
     self.pedal_peak_mps = 0.  # the highest speed reached during this accelerator press
+    self.pedal_limit_mps: float | None = None  # the accepted limit plus offset in force when this press began
 
 
 def refresh(card) -> None:
@@ -58,8 +59,9 @@ def apply_driver_steps(card, CS, *, enabled: bool) -> None:
   from the input worker are refused. tesla_set_speed is off in Safe Mode."""
   controller, helper = card.CI.CC, card.v_cruise_helper
   sync = getattr(controller, 'speed_sync', None)
+  apply_stalk_hold(card, CS, sync, enabled=enabled)
   helper.tesla_direct_steps = bool(sync is not None and sync.direct)
-  if sync is None or not helper.tesla_direct_steps:
+  if not helper.tesla_direct_steps:
     return
   from openpilot.starpilot.controllers.cruise_action import step_target
   steps = sync.take_driver_steps(time.clock_gettime_ns(time.CLOCK_BOOTTIME))
@@ -74,8 +76,14 @@ def apply_driver_steps(card, CS, *, enabled: bool) -> None:
     if last is not None and last[0] == scroll:
       if abs(helper.v_cruise_kph - last[2]) > 1e-6:
         continue  # something else (a limit, the pedal) has set it since: leave that
+      shown = (helper.v_cruise_kph, helper.v_cruise_cluster_kph)
       before = last[1]
       helper.v_cruise_kph = helper.v_cruise_cluster_kph = before
+      target = step_target(helper, step, card.is_metric)
+      if not V_CRUISE_MIN / 3.6 - 1e-5 <= target <= V_CRUISE_MAX / 3.6 + 1e-5:
+        # The fast step would leave the range (e.g. 10 -> 5 km/h): keep the first click instead.
+        helper.v_cruise_kph, helper.v_cruise_cluster_kph = shown
+        continue
     target = step_target(helper, step, card.is_metric)
     if V_CRUISE_MIN / 3.6 - 1e-5 <= target <= V_CRUISE_MAX / 3.6 + 1e-5:
       helper.apply_slc_target(target, card.is_metric)
@@ -85,20 +93,46 @@ def apply_driver_steps(card, CS, *, enabled: bool) -> None:
                                 (float(previous / 3.6), float(current / 3.6), 'accel' if current > previous else 'decel', False))
 
 
+def apply_stalk_hold(card, CS, sync, *, enabled: bool) -> None:
+  """Holding the right stalk down makes the Tesla set its own speed to the limit it detects. The comma's set speed takes
+  that number, as the driver's own change, so speed sync leaves it on the dashboard rather than scrolling it back."""
+  if sync is None:
+    return
+  adopt = sync.take_stalk_hold(time.clock_gettime_ns(time.CLOCK_BOOTTIME))
+  helper = card.v_cruise_helper
+  if adopt is None or not (enabled and helper.tesla_set_speed and helper.v_cruise_initialized and CS.canValid and
+                           not CS.canTimeout and CS.cruiseState.available):
+    return
+  speed, units = adopt
+  kph = speed if units else speed * CV.MPH_TO_KPH
+  if not V_CRUISE_MIN - 1e-5 <= kph <= V_CRUISE_MAX + 1e-5:
+    return
+  previous = helper.v_cruise_kph if helper.slc_cruise_change is None else helper.slc_cruise_change[0] * 3.6
+  helper.apply_slc_target(kph / 3.6, card.is_metric)
+  card.tesla_scroll = None
+  current = helper.v_cruise_kph
+  if abs(current - previous) >= 1e-6:
+    helper.slc_cruise_change = (float(previous / 3.6), float(current / 3.6), 'accel' if current > previous else 'decel', False)
+
+
 def pedal_hold(card, CS, now_ns: int) -> bool:
   """After an accelerator override, Hold the speed you reached: on lifting off, the highest speed reached above SET
   becomes SET as the driver's own change, so SLC holds it until the limit changes, as it does a scroll. The other two
-  choices return to SET, which is the limit plus offset or the speed the driver scrolled to."""
+  choices return to SET, which is the limit plus offset or the speed the driver scrolled to. A lower limit accepted
+  during the press is not overridden by it: SLC has already written the new limit to SET, so SET stays there."""
   receiver, helper = card.slc_set_speed, card.v_cruise_helper
   speed = float(CS.vEgoCluster) if CS.vEgoCluster > 0 else float(CS.vEgo)
   if not (helper.tesla_pedal_hold and helper.slc_pcm and helper.v_cruise_initialized and CS.cruiseState.enabled and
           CS.canValid and not CS.canTimeout and not CS.standstill and math.isfinite(speed)):
-    receiver.pedal_peak_mps = 0.
+    receiver.pedal_peak_mps, receiver.pedal_limit_mps = 0., None
     return False
   if CS.gasPressed:
+    if receiver.pedal_peak_mps <= 0.:
+      receiver.pedal_limit_mps = physical_actions.accepted_target(card.sm, now_ns)
     receiver.pedal_peak_mps = max(receiver.pedal_peak_mps, speed)
     return False
   peak, receiver.pedal_peak_mps = receiver.pedal_peak_mps, 0.
+  start_limit, receiver.pedal_limit_mps = receiver.pedal_limit_mps, None
   previous_kph = float(helper.v_cruise_kph)
   unit = 1. if card.is_metric else CV.MPH_TO_KPH
   # An override of the limit: SLC has an accepted limit in force and the speed reached is above it.
@@ -107,6 +141,8 @@ def pedal_hold(card, CS, now_ns: int) -> bool:
   if (peak <= 0. or limit is None or peak <= limit or
       round(slc_target_kph(peak, card.is_metric) / unit) <= round(previous_kph / unit)):
     return False
+  if start_limit is not None and limit < start_limit - 0.1:
+    return False  # a lower limit arrived during the press (an early one before its sign, or the sign itself)
   helper.apply_slc_target(peak, card.is_metric)
   card.slc_receipts.append(('driverChange', (previous_kph / 3.6, float(helper.v_cruise_kph / 3.6), 'accel', False),
                             previous_kph / 3.6, float(helper.v_cruise_kph / 3.6), now_ns))

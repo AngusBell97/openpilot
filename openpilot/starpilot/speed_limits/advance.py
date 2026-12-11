@@ -47,7 +47,7 @@ class Advance:
         self.encounter.accepted_ns = None
 
   def propose(self, observations, policy, upcoming: Upcoming | None, *, current_way_id: int,
-              higher_seconds: int, lower_seconds: int, speed_mps: float | None, standstill: bool, can_offer: bool,
+              higher_seconds: int, lower_reach_m: float | None, speed_mps: float | None, standstill: bool, can_offer: bool,
               confirmation_active: bool, now_ns: int, pending: acc.PendingDecision | None, live: acc.Candidate | None,
               current_unresolved: bool):
     self.boundary_id, self.started_ns = '', None
@@ -134,15 +134,19 @@ class Advance:
       else:
         encounter.started_ns = None
 
-    seconds = (higher_seconds if upcoming_candidate is not None and upcoming_candidate.speed_mps > current.speed_mps
-               else lower_seconds)
+    # A higher limit is offered the chosen seconds ahead at the current speed. A lower one is offered within the
+    # road distance its timing mode gives (Seconds before, Distance before or Auto; lower_timing.offer_distance).
+    higher = upcoming_candidate is not None and upcoming_candidate.speed_mps > current.speed_mps
+    reach_m = ((speed_mps * higher_seconds if type(higher_seconds) is int and 0 < higher_seconds <= 10 and
+                type(speed_mps) in (int, float) else None) if higher else lower_reach_m)
     pending_current = (pending is not None and live is not None and
                        pending.candidate.source == live.source and pending.candidate.speed_mps == live.speed_mps)
     # shortcut: use fresh GPS distance without propagation; revisit only if replay shows material timing error.
     current_first = current_unresolved and (encounter is None or encounter.crossed)
-    eligible = (can_offer and not (pending_current or current_first) and type(seconds) is int and 0 < seconds <= 10 and not standstill and
+    eligible = (can_offer and not (pending_current or current_first) and not standstill and
                 speed_mps is not None and type(speed_mps) in (int, float) and math.isfinite(speed_mps) and speed_mps > 0 and
-                upcoming is not None and upcoming.distance_m <= speed_mps * seconds)
+                type(reach_m) in (int, float) and math.isfinite(reach_m) and reach_m > 0 and
+                upcoming is not None and upcoming.distance_m <= reach_m)
     if eligible and upcoming is not None and upcoming_candidate is not None:
       if encounter is None or replaced and not (encounter.crossed and pending_preview):
         proposed = dict(observations)

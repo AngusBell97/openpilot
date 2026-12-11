@@ -182,10 +182,12 @@ class TestModelLeadTrajectory(unittest.TestCase):
     self.assertGreater(ordinary, .1)
     self.assertLess(ordinary, bypass)
 
-  def test_actual_planner_applies_automatic_boost_only_for_standard_and_aggressive(self):
-    for personality, automatic in (('relaxed', False), ('standard', True), ('aggressive', True)):
-      with self.subTest(personality=personality):
+  def test_actual_planner_applies_automatic_boost_at_any_nonzero_strength(self):
+    for personality, scale, automatic in (('relaxed', 0., False), ('relaxed', .5, True), ('standard', .5, True),
+                                          ('aggressive', 1., True), ('aggressive', 0., False)):
+      with self.subTest(personality=personality, scale=scale):
         planner = self.planner()
+        planner.personality_boost_scale = scale
         sm, _ = inputs()
         sm['radarState'].leadOne.present = sm['radarState'].leadTwo.present = False
         sm['selfdriveState'].experimentalMode = True
@@ -237,7 +239,8 @@ class TestModelLeadTrajectory(unittest.TestCase):
     self.assertGreater(planner.output_a_target, -.4)
 
   def test_actual_planner_scales_only_the_automatic_extra_acceleration(self):
-    for personality in ('standard', 'aggressive'):
+    results = []
+    for personality in ('relaxed', 'standard', 'aggressive'):
       outputs = []
       for scale in (0., .5, 1., 2.):
         planner = self.planner()
@@ -259,6 +262,9 @@ class TestModelLeadTrajectory(unittest.TestCase):
       self.assertGreater(outputs[2], outputs[0])
       self.assertAlmostEqual(outputs[1], (outputs[0] + outputs[2]) / 2)
       self.assertAlmostEqual(outputs[3], outputs[0] + 2 * (outputs[2] - outputs[0]))
+      results.append(outputs)
+    self.assertEqual(results[0], results[1])  # the same strength is the same boost in every personality
+    self.assertEqual(results[0], results[2])
 
   def test_planner_fault_stale_future_and_missing_health_fall_back_exactly(self):
     variants = [lambda s: s.logMonoTime.update(modelV2=NOW-150_000_001),

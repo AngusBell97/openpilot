@@ -7,6 +7,7 @@ from openpilot.starpilot.ui.long_profile_feature import CATEGORY_HELP, VALUE_HEL
 from openpilot.starpilot.ui.feature_settings_state import SLC_OFFSET_KEYS
 
 from openpilot.starpilot.longitudinal.enhanced_stop_hold import KEY as HOLD_KEY, DESCRIPTION as HOLD_DESCRIPTION
+from openpilot.starpilot.ui.tesla_vehicle_text import WAKE_DESCRIPTION, WAKE_RESTART
 
 DESCRIPTIONS = {
   'VolkswagenMuteClusterTakeover': 'Hides StarPilot’s takeover message and chime in the instrument cluster. StarPilot’s device alerts stay active.',
@@ -73,16 +74,23 @@ DESCRIPTIONS = {
   'RedneckCruise': 'Adjusts conventional factory cruise with Resume and Set after the next startup.',
   'LowSpeedCruiseOnSet': ('Uses the vehicle’s minimum engagement speed as the floor when pressing SET with StarPilot cruise. ' +
                          'SET uses your current speed when you are above that floor.'),
-  'StandardPersonalityBoostStrength': 'Sets how strongly End to End accelerates on clear roads. 100% matches the Aggressive default.',
-  'AggressivePersonalityBoostStrength': 'Sets how strongly End to End accelerates on clear roads. 100% matches the Aggressive default.',
-  'RelaxedPersonalityBoostStrength': ('Sets how strongly End to End accelerates on clear roads. 0% leaves normal boost off. ' +
-                                     'Add Extra Boost can still help return to set speed.'),
+  'StandardPersonalityBoostStrength': 'Sets the End to End boost. The percentage means the same in Aggressive, Standard and Relaxed, up to 200%. 0% is off.',
+  'AggressivePersonalityBoostStrength': 'Sets the End to End boost. The percentage means the same in Aggressive, Standard and Relaxed, up to 200%. 0% is off.',
+  'RelaxedPersonalityBoostStrength': 'Sets the End to End boost. The percentage means the same in Aggressive, Standard and Relaxed, up to 200%. 0% is off.',
   'TrafficPersonalityBoost': 'Scales clear-road End to End assistance in Traffic Mode. 200% is the default and 0% is off.',
   'ConvergeToSetSpeed': ('Helps End to End reach set speed when the road is clear, even when normal boost would do little or nothing. ' +
                          'Adjust the amount with your driving personality’s Boost Strength. ' +
                          'Lead spacing, stops, speed limits, curves and driver overrides still take priority.'),
   'FasterLeadTakeoff': ('Improves launches from a stop and responds sooner when a lead starts moving. ' +
                         'Selected acceleration profiles, stop detection and vehicle limits still apply.'),
+  'TrafficLightStartAssist': ('Gets the car rolling sooner in Experimental when the model pulls away from a full stop with '
+                              'no car within 20 m, such as the front of the queue at a traffic light. It adds a small push '
+                              'until the car is moving, then the model drives the rest. When the model sees the lights go '
+                              'red and amber after a wait of at least 3 seconds, it also rolls the car forward about 1 m '
+                              'at walking pace, then pulls away at the green; if no green comes within 2.5 seconds, the car '
+                              'stops again. It could start on plain red, so keep your foot ready. Off while the indicator '
+                              'is on or a pedal is pressed. Separate from Faster Takeoffs.'),
+  'TrafficLightStartAssistStrength': ('Sets the size of the push. 100% is 0.7 m/s² until the car reaches 1 mph.'),
   'CustomPersonalities': 'Uses your following-time and jerk settings for the selected driving personality.',
   'profile:stopped_gap': 'Adds this distance to the following gap behind a stopped lead vehicle.',
   'profile:global_acceleration': 'Chooses the acceleration curve used by personalities set to Use global preset.',
@@ -105,8 +113,15 @@ DESCRIPTIONS = {
                       '+ accepts and − declines within 30 seconds.'),
   'SLCAdvanceHigherSeconds': ('Offers higher mapped limits early using road distance and current speed. ' +
                              'Existing adoption and confirmation settings still apply.'),
-  'SLCAdvanceLowerSeconds': ('Offers lower mapped limits early using road distance and current speed. ' +
-                            'Existing adoption and confirmation settings still apply.'),
+  'SLCAdvanceLowerMode': ('How early SLC takes a lower limit from the map. Off waits until you reach the sign. ' +
+                         'Seconds before and Distance before take it that far ahead. Auto works out from your speed and ' +
+                         'braking settings where slowing has to start to be down to the new limit at the sign, and takes ' +
+                         'it there. The car then slows at your usual braking. Confirm limits still applies.'),
+  'SLCAdvanceLowerSeconds': 'How many seconds before a lower mapped limit SLC takes it, at your current speed.',
+  'SLCAdvanceLowerDistance': 'How far before a lower mapped limit SLC takes it.',
+  'SLCAdvanceLowerAutoOffset': ('Where Auto has you down to the new limit: at the sign, or a few seconds before or after it ' +
+                                'at the new speed. For example, 2 s before the sign at 30 mph is about 27 m (90 ft) early. ' +
+                                'If that point is reached without slowing before the sign, the limit is taken at the sign.'),
   'SLCPriority1': "Chooses where SLC gets speed limits. SLC always uses the newest limit from any source. If two arrive at the same time, this one wins.",
   'SLCPriority2': "Chooses a second place SLC gets speed limits. Its new limits are used just like the primary source's. Choose Off to stop using it.",
   'SLCPriority3': "Chooses an optional third place SLC gets speed limits. Its new limits are used like the others. Choose Off to stop using it.",
@@ -129,7 +144,6 @@ DESCRIPTIONS = {
   'GMLongitudinalTune': 'Selects the supported vehicle speed-control response tune.',
   'TruckTuning': 'Softens small acceleration requests, reduces grade correction and smooths light braking on supported GM trucks.',
   'EVTuning': 'Selects EV acceleration curves for inherited acceleration presets.',
-  'TeslaAOLDisengageOnBrake': 'Disarms Tesla Always On Lateral when you press the brake, with either harness.',
   'RemoteStartBootsComma': 'Wakes comma during GM remote start.',
   'HKGRemoteStartBootsComma': 'Wakes comma during Hyundai, Kia or Genesis remote climate operation.',
   'IgnoreIgnitionLine': 'Uses GM CAN ignition instead of the harness ignition signal.',
@@ -142,7 +156,7 @@ DESCRIPTIONS = {
   'StarPortUsbPhone': 'Over USB, presents the comma as an Android phone until the car asks for Android Auto, for cars that never start it otherwise.',
   'StarPortHeadUnitExperiments': 'Shows experimental fixes for specific cars and dongles, each with its own switch. Off is the standard connection.',
   'StarPortDedicatedWifi': "Joins the car's Wi-Fi on a second interface so the comma stays on its home Wi-Fi or phone hotspot.",
-  'TeslaWakeOnCAN': 'Wakes comma when the Tesla wakes up, before you press the brake.',
+  'TeslaWakeOnCAN': WAKE_DESCRIPTION,
   'RadarRecoveryAlert': 'Play a chime and show a brief message when a radar fault clears. You must re-engage manually.',
   'CameraView': 'Chooses the camera view shown on the driving screen.',
   'DeveloperSidebar': 'Shows live developer metrics on the right of the Big driving screen. Off gives that space back to the road view.',
@@ -232,11 +246,10 @@ INITIALIZATION = {
   'VoltOnePedalMode': ('First enable requires the next vehicle startup to configure the braking safety ' +
     'permission. An already admitted mode can be disabled live.'),
   'VoltSNG': 'Applies when the vehicle controller next starts: its fresh resume-plan input is created for the selected stop-and-go mode.',
-  'TeslaAOLDisengageOnBrake': 'Requires the next vehicle startup to configure the Tesla brake/disarm safety permission.',
   'RemoteStartBootsComma': 'Requires a device restart to load the matching Panda ignition firmware.',
   'HKGRemoteStartBootsComma': 'Requires a device restart to load the matching Panda ignition firmware.',
   'IgnoreIgnitionLine': 'Requires a device restart to load the matching Panda ignition firmware.',
-  'TeslaWakeOnCAN': 'Requires a device restart to load the matching Panda ignition firmware.',
+  'TeslaWakeOnCAN': WAKE_RESTART,
   'FordPrefSteerAngleCurvature': 'Requires the next vehicle startup to configure the pinion measurement in Panda safety.',
 }
 
@@ -385,6 +398,10 @@ def purpose(row):
     from openpilot.starpilot.longitudinal.developer_tuning import FIELDS, PREFIX
     field = FIELDS.get(key.removeprefix(PREFIX).removesuffix(":reset"))
     return field[-1] if field is not None else None
+  if key == 'AlphaLongitudinalEnabled' and len(row.capability or ()) > 2:
+    from openpilot.starpilot.ui.tesla_vehicle_text import alpha_long_description, is_tesla
+    if is_tesla(row.capability[0]):  # its own wording on a Tesla (tesla_vehicle_text)
+      return alpha_long_description(row.capability[0], row.capability[2])
   if key in DESCRIPTIONS:
     return DESCRIPTIONS[key]
   if key.startswith(('wheel:', 'conditional:button:')):
@@ -405,7 +422,8 @@ def purpose(row):
     if category in CATEGORY_HELP:
       if len(parts) == 3:
         return CATEGORY_HELP[category]
-      return {'following': 'Sets following time at this speed. Higher values leave more space.',
+      # Following points carry no description (Angus, 5 Dec 2026).
+      return {'following': '',
               'acceleration': 'Sets the acceleration limit at this speed. Higher values allow stronger acceleration.',
               'braking': 'Sets braking response at this speed. Higher values allow stronger braking.'}[category]
   if key.startswith(('Aggressive', 'Standard', 'Relaxed', 'Traffic')):

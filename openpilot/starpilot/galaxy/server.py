@@ -537,6 +537,21 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         server.settings_source = settings_gateway
       return settings_gateway
 
+  def record_restart(key, label, before, after):
+    # Saves made outside the settings gateway; a reminder must never turn a save into an error.
+    try:
+      feature_settings().restarts.record(key, label, before, after)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+      pass
+
+  def saved_text(key):
+    from openpilot.starpilot.saved_source import read_saved
+    try:
+      raw, readable = read_saved(feature_settings().params, key, 4096)
+    except (OSError, ValueError, TypeError, AttributeError):
+      return None
+    return raw.decode('utf-8', 'replace') if readable and raw is not None else None
+
   def settings_recovery():
     nonlocal recovery_gateway
     gateway = feature_settings()
@@ -1485,6 +1500,14 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         result = training_results_source.snapshot()
         if self.require_session():
           self.json(200, result)
+      elif path == '/api/flm/segment-review':
+        if not self.require_session():
+          return
+        if not self.direct_local() or urlsplit(self.path).query:
+          self.json(403, {'error': 'Segment review requires a local Galaxy connection'})
+          return
+        from openpilot.starpilot.flm.segment_review import visible_snapshot
+        self.json(200, {'review': visible_snapshot(training_results_source.preference())})
       elif path.startswith('/api/flm/'):
         if self.require_session():
           self.json(404, {'error': 'Not found'})
@@ -1665,6 +1688,16 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
             self.json(401, {'error': 'Sign in to Galaxy'})
       elif path == '/api/settings/non-defaults':
         non_default_settings(self, settings_recovery)
+      elif path == '/api/settings/restart-needs':
+        if not self.require_session():
+          return
+        try:
+          result = feature_settings().restart_needs()
+        except (OSError, RuntimeError, ValueError):
+          self.json(503, {'error': 'Restart reminders are unavailable'})
+        else:
+          if self.require_session():
+            self.json(200, result)
       elif path == '/api/settings/mode':
         if not self.require_session():
           return
@@ -1897,6 +1930,26 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
             self.json(202, result)
           else:
             self.json(401, {'error': 'Sign in to Galaxy'})
+        return
+      if path == '/api/settings/flm-segment-review':
+        identity = self.settings_session()
+        if identity is None:
+          self.json(401, {'error': 'Sign in to Galaxy'})
+          return
+        if not self.direct_local() or urlsplit(self.path).query:
+          self.json(403, {'error': 'Segment review requires a local Galaxy connection'})
+          return
+        from openpilot.starpilot.flm.segment_review import request
+        def authorized():
+          return self.settings_session() == identity
+        try:
+          result = request(payload, training_results_source.preference, authorized)
+        except ValueError as error:
+          self.json(409 if authorized() else 401, {'error': str(error) if authorized() else 'Sign in to Galaxy'})
+        except OSError:
+          self.json(503, {'error': 'Could not queue the segment review'})
+        else:
+          self.json(202 if authorized() else 401, result if authorized() else {'error': 'Sign in to Galaxy'})
         return
       if path == '/api/settings/flm-finding/accept':
         identity = self.settings_session()
@@ -2204,7 +2257,11 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
               nav = navigation_owner()
               keywords = {'expected_revision': payload['revision'], 'authorized': authorized}
               if action == 'configure':
+                slowdown_before = nav.snapshot().get('turnSlowdownPercent') if slowdown_change else None
                 result = nav.configure(payload['patch'], **keywords)
+                if slowdown_change:
+                  record_restart('navigation:turnSlowdownPercent', 'Turn slowdown distance', slowdown_before,
+                                 payload['patch']['turnSlowdownPercent'])
               elif action == 'testGoogleKey':
                 result = dict(nav.snapshot(), googleKeyTest=nav.test_google_key(payload.get('key')))
               elif action == 'resolveShare':
@@ -2604,7 +2661,19 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
               action = 'configure' if path.endswith('/laboratory') else path.rsplit('/', 1)[-1]
               result = model_laboratory().action(action, payload)
             else:
-              result = model_owner().action(path.rsplit('/', 1)[-1], payload)
+              model_action = path.rsplit('/', 1)[-1]
+              owner = model_owner()
+              model_before = None
+              if model_action == 'active' and isinstance(payload, dict) and payload.get('profile') in ('small', 'big'):
+                from openpilot.starpilot.models.manager import preferences as model_preferences
+                try:
+                  model_before = model_preferences(owner.root).get(payload['profile'])
+                except (OSError, ValueError, AttributeError):
+                  model_before = None
+              result = owner.action(model_action, payload)
+              if model_action == 'active' and isinstance(result, dict) and result.get('message') == 'Model selected for the next drive':
+                record_restart(f"model:{payload['profile']}", 'Driving model' if payload['profile'] == 'small' else 'Driving model (external GPU)',
+                               model_before, payload.get('model'))
         except ValueError as error:
           self.json(409, {'error': str(error)})
         except (OSError, RuntimeError):
@@ -2906,8 +2975,14 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
           self.json(401, {'error': 'Sign in to Galaxy'})
           return
         try:
+          # Door locks and the active security key are read when the car starts.
+          restart = {'lock': ('LockDoors', 'Lock doors'), 'unlock': ('UnlockDoors', 'Unlock doors'),
+                     'use_key': ('SecOCKey', 'Security key')}.get(payload.get('action')) if isinstance(payload, dict) else None
           with effect_lock:
+            toyota_before = saved_text(restart[0]) if restart else None
             result = toyota_owner().action(payload, *identity, session_valid=lambda: self.settings_session() == identity)
+            if restart:
+              record_restart(restart[0], restart[1], toyota_before, saved_text(restart[0]))
         except ValueError:
           self.json(400, {'error': 'Invalid Toyota request'})
         except ToyotaToolsChanged:
@@ -3227,9 +3302,10 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                 raise SettingsChanged('Session changed')
               saved = feature_settings().confirm(payload['intent'], *identity,
                                                   session_valid=lambda: self.settings_session() == identity)
+              restart = feature_settings().last_restart if saved else None
             if not saved:
               raise SettingsChanged('Saved source or vehicle state changed')
-            result = {'saved': True}
+            result = {'saved': True, **({'restart': restart} if restart else {})}
             if 'page' in payload:
               try:
                 result['page'] = feature_settings().page(payload['page'], *identity)

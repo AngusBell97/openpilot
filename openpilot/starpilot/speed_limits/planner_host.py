@@ -67,8 +67,7 @@ class SavedSlcLifecycle:
     preserve_runtime = continuing_control
     if self.runtime is not None and self.configuration is not None:
       old_admitted, old_settings, *old_display = self.configuration
-      retimed = replace(old_settings, advance_higher_seconds=settings.advance_higher_seconds,
-                        advance_lower_seconds=settings.advance_lower_seconds)
+      retimed = replace(old_settings, advance_higher_seconds=settings.advance_higher_seconds, advance_lower=settings.advance_lower)
       timing_only = configuration == (old_admitted, retimed, *old_display)
       preserve_runtime |= configuration[:-1] == (old_admitted, replace(retimed, offsets=settings.offsets), *old_display[:-1])
     if preserve_runtime:
@@ -79,8 +78,9 @@ class SavedSlcLifecycle:
       if choices_changed or settings.offsets != self.runtime.settings.offsets or configuration[5] != self.configuration[5]:
         self.runtime.update_offsets(settings.offsets, is_metric=configuration[5])
       if (settings.advance_higher_seconds != self.runtime.settings.advance_higher_seconds or
-          settings.advance_lower_seconds != self.runtime.settings.advance_lower_seconds):
-        self.runtime.update_advance(settings.advance_higher_seconds, settings.advance_lower_seconds)
+          settings.advance_lower != self.runtime.settings.advance_lower):
+        self.runtime.update_advance(settings.advance_higher_seconds, settings.advance_lower_seconds,
+                                    lower_timing=settings.advance_lower)
       if settings.wheel_override != self.runtime.settings.wheel_override:
         self.runtime.state = replace(self.runtime.state, wheel_override_metric=None, wheel_override_since_ns=0)
       self.runtime.settings = settings
@@ -104,7 +104,7 @@ class SavedSlcLifecycle:
       pending_cruise.clear()
     return self.runtime, True
 
-  def step(self, sm, now_ns, pending_actions, pending_cruise, *, drive_changed, wheel_override_blocked=False):
+  def step(self, sm, now_ns, pending_actions, pending_cruise, *, drive_changed, wheel_override_blocked=False, brake_response=None):
     runtime = self.runtime
     if runtime is None:
       return None
@@ -119,7 +119,8 @@ class SavedSlcLifecycle:
                pending_actions[0][0] <= now_ns else None)
     previous_accepted = runtime.history_limit
     output = runtime.step(sm, self.cp, now_ns=now_ns, request=request, cruise_event=cruise_event,
-                          confirmation_grace_ns=ACTION_MAX_AGE_NS, wheel_override_blocked=wheel_override_blocked)
+                          confirmation_grace_ns=ACTION_MAX_AGE_NS, wheel_override_blocked=wheel_override_blocked,
+                          brake_response=brake_response)
     accepted = runtime.history_limit
     if accepted != previous_accepted:
       self.params.put("SLCQualifiedHistory", json.loads(history.encode(accepted, time.time_ns())) if accepted is not None else {})

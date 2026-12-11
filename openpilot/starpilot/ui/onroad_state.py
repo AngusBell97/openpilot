@@ -132,6 +132,8 @@ class OnroadAlert:
   alert_type: str = ""
   user_prompt: bool = False
   visual_alert: int = 0
+  # Set Following Distance to Current's changed points: (speed in mph, old seconds, new seconds). Drawn as a table.
+  rows: tuple[tuple[int, float, float], ...] = ()
 
 
 def is_lane_change_notice(alert: OnroadAlert) -> bool:

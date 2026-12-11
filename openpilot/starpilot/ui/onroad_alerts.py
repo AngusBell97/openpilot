@@ -13,6 +13,9 @@ from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import Alert as NativeAlert, AlertRenderer as NativeAlertRenderer
 from openpilot.starpilot.ui.presentation import BitmapFonts, FontRole, Profile
 
+# Set Following Distance to Current's table of changed points on the comma 3X screen (the comma 4 uses the whole screen).
+POINT_TABLE_LARGE_HEIGHT = 520
+
 
 def _wrap_display(text, measure, width):
   lines, current = [], ""
@@ -99,12 +102,84 @@ class AlertRenderer:
     else:
       self._previous = alert
       self._alpha.update(1)
+    if alert.rows:
+      if self.fonts.profile == Profile.LARGE:
+        self._point_table(rect, alert, self._position.update(rect.y + rect.height - POINT_TABLE_LARGE_HEIGHT),
+                          POINT_TABLE_LARGE_HEIGHT)
+      else:
+        self._point_table(rect, alert, compact_y, rect.height)
+      return
     if self.fonts.profile == Profile.LARGE:
       height = rect.height if alert.size == AlertSize.FULL else 271 if alert.size == AlertSize.SMALL else 420
       self._large(rect, alert, self._position.update(rect.y + rect.height - height),
                   text_only=alert.alert_type.split('/', 1)[0] in self.text_only_alert_names)
     else:
       self._compact(rect, alert, compact_y)
+
+  def _point_table(self, rect: rl.Rectangle, alert: OnroadAlert, top: float, height: float) -> None:
+    """Set Following Distance to Current: the personality and the time set on one line, then every changed 10 mph
+    point as "30 mph  1.25 -> 1.80": one column up to four points, else two without "mph" when the top line already
+    says mph, so the numbers stay large. The arrow is drawn: the bitmap fonts have no arrow glyph."""
+    compact = self.fonts.profile == Profile.COMPACT
+    scale = 1. if compact else 2.
+    alpha = self._alpha.x
+    background = rl.Color(0, 0, 0, int(255 * 0.9 * alpha))
+    solid = round(height * 0.85)
+    rl.draw_rectangle(int(rect.x), int(top), int(rect.width), solid, background)
+    rl.draw_rectangle_gradient_v(int(rect.x), int(top + solid), int(rect.width), int(height - solid),
+                                 background, rl.Color(0, 0, 0, 0))
+    bright = rl.Color(255, 255, 255, int(255 * 0.95 * alpha))
+    dim = rl.Color(255, 255, 255, int(255 * 0.6 * alpha))
+    pad = 18 * scale
+    width = rect.width - 2 * pad
+    title, detail = (str(alert.text1).lower(), str(alert.text2).lower()) if compact else (str(alert.text1), str(alert.text2))
+    detail_size = 26 * scale
+    detail_w = self.fonts.measure(detail, FontRole.ROMAN, detail_size).width
+    title_size = self._fit_size(title, FontRole.DISPLAY, 44 * scale, width - detail_w - pad, -0.02)
+    title_h = self.fonts.measure(title, FontRole.DISPLAY, title_size).height
+    detail_h = self.fonts.measure(detail, FontRole.ROMAN, detail_size).height
+    title_y = top + 6 * scale
+    self.fonts.draw(title, FontRole.DISPLAY, title_size, rect.x + pad, title_y, bright, spacing=-0.02 * title_size)
+    self.fonts.draw(detail, FontRole.ROMAN, detail_size, rect.x + rect.width - pad - detail_w,
+                    title_y + (title_h - detail_h) * 0.7, dim)
+
+    rows = alert.rows
+    columns = 1 if len(rows) <= 4 else 2
+    per_column = -(-len(rows) // columns)
+    area_top = title_y + title_h * 0.92 + 4 * scale
+    line_h = (top + height - 10 * scale - area_top) / per_column
+    column_gap = pad * 1.5
+    column_w = (width - column_gap * (columns - 1)) / columns
+
+    # The points are 10 mph apart in any units; the top line names mph only when the display is in mph.
+    unit = "" if columns == 2 and detail.endswith("mph") else " mph"
+
+    def widths(size):
+      label = self.fonts.measure("90" + unit, FontRole.ROMAN, size).width
+      value = self.fonts.measure("0.00", FontRole.BOLD, size).width
+      return label, value, size * 0.8, size * 0.4
+
+    size = min(34 * scale, line_h * 0.8)
+    while size > 14 * scale and sum((widths(size)[0], 2 * widths(size)[1], widths(size)[2], 3 * widths(size)[3])) > column_w:
+      size -= 1
+    label_w, value_w, arrow_w, gap = widths(size)
+    text_h = self.fonts.measure("0", FontRole.ROMAN, size).height
+    for index, (speed, old, new) in enumerate(rows):
+      column, line = divmod(index, per_column)
+      x = rect.x + pad + column * (column_w + column_gap)
+      y = area_top + line * line_h + (line_h - text_h) / 2
+      label = f"{speed}{unit}"
+      self.fonts.draw(label, FontRole.ROMAN, size, x + label_w - self.fonts.measure(label, FontRole.ROMAN, size).width, y, dim)
+      x += label_w + gap
+      self.fonts.draw(f"{old:.2f}", FontRole.ROMAN, size, x, y, dim)
+      x += value_w + gap
+      middle, thickness = y + text_h * 0.52, max(2., size * 0.09)
+      tip = rl.Vector2(x + arrow_w, middle)
+      rl.draw_line_ex(rl.Vector2(x, middle), tip, thickness, bright)
+      rl.draw_line_ex(rl.Vector2(x + arrow_w - size * 0.3, middle - size * 0.25), tip, thickness, bright)
+      rl.draw_line_ex(rl.Vector2(x + arrow_w - size * 0.3, middle + size * 0.25), tip, thickness, bright)
+      x += arrow_w + gap
+      self.fonts.draw(f"{new:.2f}", FontRole.BOLD, size, x, y, bright)
 
   def _large(self, rect: rl.Rectangle, alert: OnroadAlert, animated_y: float, *, text_only: bool = False) -> None:
     background_alpha = int(255 * 0.9 * self._alpha.x)

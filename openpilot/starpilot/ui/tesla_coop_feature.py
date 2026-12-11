@@ -6,7 +6,7 @@ from openpilot.starpilot.ui.feature_settings_state import FeatureRow
 
 KEYS = frozenset(('TeslaCoopSteering',))
 ROWS = (('TeslaCoopSteering', 'Tesla Co-op Steering',
-         'Model 3 and Model Y. Light steering input adjusts the assisted steering angle within its limits. Applies after the next startup.'),)
+         'Turn the wheel gently to adjust your line while StarPilot steers. A firm turn disengages StarPilot. Changes apply the next time the car starts.'),)
 
 
 class TeslaCoopFeature:

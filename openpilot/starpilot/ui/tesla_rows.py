@@ -1,8 +1,8 @@
 """Tesla Model 3/Y settings rows, joined to the features the settings owner already builds.
 
 feature_settings_owner.py sits at the repository's 120 KiB file limit, so the Tesla rows come in through these two
-subclasses rather than new branches there. Vehicle Settings gets the CAN add-on cable and Comma can set speed on Tesla
-dashboard above the existing Tesla screen rows; Wheel Controls gets the Tesla controls below the wheel buttons. Other
+subclasses rather than new branches there. Vehicle Settings gets Comma can set speed on Tesla dashboard above the existing
+Tesla screen rows and the CAN add-on cable's own card at the end; Wheel Controls gets the Tesla controls below the wheel buttons. Other
 cars get exactly the rows they had: both additions are empty unless the car is a Tesla Model 3 or Model Y.
 """
 from openpilot.starpilot.ui.tesla_controls_feature import KEYS as CONTROL_KEYS, TeslaControlsFeature
@@ -24,6 +24,11 @@ class TeslaVehicleRows(TeslaScreenFeature):
 
   def rows(self, parked):
     return (*self.set_speed.rows(parked), *super().rows(parked))
+
+  def cable_rows(self):
+    """The CAN add-on cable's card, last on the Vehicle page because the rows after a heading belong to its card."""
+    from openpilot.starpilot.ui.tesla_set_speed_feature import cable_rows
+    return cable_rows(self.set_speed.vehicle_params())
 
   def apply(self, request):
     if request.key in SET_SPEED_KEYS:

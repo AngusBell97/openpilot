@@ -13,6 +13,7 @@ from openpilot.starpilot.common.car_control_config import PARAM
 from openpilot.starpilot.favorites.actions import BOOKMARK
 from openpilot.starpilot.galaxy.settings import AuthorityContext, SettingsGateway
 from openpilot.starpilot.speed_limits.runtime_settings import ADVANCE_KEYS, PEDAL_OVERRIDE_KEY
+from openpilot.starpilot.speed_limits.lower_timing import LOWER_MODE_KEY
 from openpilot.starpilot.tests.tesla_set_speed_fixture import tesla
 from openpilot.starpilot.ui import feature_settings_owner
 from openpilot.starpilot.ui.feature_settings_owner import FeatureSettingsOwner
@@ -29,7 +30,7 @@ OTHER_CARS = sorted({str(next(iter(brand))) for brand in BRANDS if str(next(iter
                     {'TESLA_MODEL_X', 'TESLA_MODEL_S_HW1', 'TESLA_MODEL_S_PREAP', 'HYUNDAI_IONIQ_5', 'TOYOTA_RAV4_TSS2'})
 PAGES = (FeaturePage.VEHICLE, FeaturePage.WHEEL, FeaturePage.SLC)
 CABLE_LABEL = 'Tesla CAN add-on cable'
-RULE_KEYS = (*ADVANCE_KEYS, PEDAL_OVERRIDE_KEY)
+RULE_KEYS = (ADVANCE_KEYS[0], LOWER_MODE_KEY, PEDAL_OVERRIDE_KEY)
 
 
 class ScreenRowsBefore(TeslaScreenFeature):

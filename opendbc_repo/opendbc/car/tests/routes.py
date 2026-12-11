@@ -145,7 +145,7 @@ non_tested_cars = [
   TOYOTA.TOYOTA_COROLLA,
   TOYOTA.TOYOTA_RAV4H,
 
-  # No route yet (no longer dashcam-only: stock Autosteer is now read from DAS_status)
+  # These are on the 2-bit DAS_steeringControlType firmware, which is dashcam only, need new routes
   TESLA.TESLA_MODEL_X,
 
 ]
